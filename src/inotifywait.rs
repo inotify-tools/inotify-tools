@@ -159,7 +159,11 @@ fn real_main() -> i32 {
     if let Some(t) = &o.timefmt {
         lib.set_printf_timefmt(t);
     }
-    if !o.filters.install(&mut lib, o.recursive) {
+    let has_include = o.filters.has_include();
+    // Only monitors add watches for new directories. Filter one-shot
+    // include waits inside next_event to retain its original timeout.
+    let filter_recursive = if has_include && !o.monitor { 0 } else { o.recursive };
+    if !o.filters.install(&mut lib, filter_recursive) {
         return EXIT_FAILURE;
     }
 
@@ -299,7 +303,6 @@ fn real_main() -> i32 {
 
     // Now wait till we get event
     let mut moves = MoveTracker::default();
-    let has_include = o.filters.has_include();
 
     let last_event = loop {
         let event = match lib.next_event(o.timeout) {
@@ -317,13 +320,11 @@ fn real_main() -> i32 {
         // New directories bypass the library filter on recursive watches so
         // that we can watch their children, not necessarily report the event.
         let report = !has_include
+            || !o.monitor
             || !recursive
             || mask & IN_ISDIR == 0
             || mask & (IN_CREATE | IN_MOVED_TO) == 0
             || lib.event_matches_filter(&event);
-        if !report && !o.monitor {
-            continue;
-        }
         if report && o.quiet < 2 && mask & orig_events != 0 {
             output_event(&mut lib, &o, &event);
         }

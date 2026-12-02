@@ -11,11 +11,14 @@ start_watch() {
     ../../src/inotifywait --inotify --timeout 2 --event CREATE "$@" \
         "$watchdir" >actual 2>error &
     watcher=$!
+    noise_pid=
     test_when_finished '
-        if test -n "$watcher"; then
-            kill "$watcher" 2>/dev/null
-            wait "$watcher" 2>/dev/null
-        fi
+        for pid in "$watcher" "$noise_pid"; do
+            if test -n "$pid"; then
+                kill "$pid" 2>/dev/null
+                wait "$pid" 2>/dev/null
+            fi
+        done
         :
     ' || return 1
     wait_for_line 'Watches established.' error
@@ -75,6 +78,45 @@ test_expect_success 'nonmatching directory does not satisfy a recursive single w
     mkdir single/other &&
     finish_watch 2 &&
     test_must_be_empty actual
+'
+
+start_noise() {
+    (
+        for i in $(seq 24); do
+            mkdir "noisy/other_$i" || exit 1
+            printf "started\n" >noise-started
+            sleep 0.1
+        done
+        touch noise-finished
+    ) &
+    noise_pid=$!
+    wait_for_line started noise-started
+}
+
+test_expect_success 'nonmatching directory traffic cannot extend the one-shot timeout' '
+    start_watch noisy --recursive --include "/target$" --timeout 1 &&
+    start_noise &&
+    finish_watch 2 &&
+    test_must_be_empty actual &&
+    test ! -e noise-finished &&
+    kill -0 "$noise_pid"
+'
+
+test_expect_success 'one-shot wait reports a match before the deadline after a nonmatch' '
+    start_watch timed --recursive --include "/target$" &&
+    mkdir timed/other timed/target &&
+    finish_watch 0 &&
+    printf "timed/ CREATE,ISDIR target\n" >expect &&
+    test_cmp expect actual
+'
+
+test_expect_success 'untimed single wait still ignores nonmatches and reports a match' '
+    start_watch untimed --recursive --include "/target$" --timeout 0 &&
+    mkdir untimed/other untimed/target &&
+    wait_for_line "untimed/ CREATE,ISDIR target" actual &&
+    finish_watch 0 &&
+    printf "untimed/ CREATE,ISDIR target\n" >expect &&
+    test_cmp expect actual
 '
 
 test_expect_success 'recursive monitor reports matching directories and watches nonmatching ones' '
