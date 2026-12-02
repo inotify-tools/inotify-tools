@@ -5,7 +5,7 @@ test_description='Recursive watch with multiple include filters
 Verify that:
 1. Files matching any include pattern trigger events
 2. Files not matching any pattern are ignored
-3. Directory events are not shown but directories are still watched
+3. Nonmatching directory events are not shown but directories are still watched
 '
 
 . ./sharness.sh
