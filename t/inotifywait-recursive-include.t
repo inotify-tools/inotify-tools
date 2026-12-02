@@ -4,7 +4,7 @@ test_description='Recursive watch with include filter
 
 Verify that:
 1. Only files matching include pattern are shown in events
-2. Directory events are not shown but directories are still watched
+2. Nonmatching directory events are not shown but directories are still watched
 3. Files matching pattern in subdirectories trigger events
 '
 

@@ -313,11 +313,19 @@ fn real_main() -> i32 {
             }
         };
 
-        if o.quiet < 2 && (event.mask as i32 & orig_events) != 0 {
-            // With an include filter, directory events are not shown.
-            if !has_include || event.mask as i32 & IN_ISDIR == 0 {
-                output_event(&mut lib, &o, &event);
-            }
+        let mask = event.mask as i32;
+        // New directories bypass the library filter on recursive watches so
+        // that we can watch their children, not necessarily report the event.
+        let report = !has_include
+            || !recursive
+            || mask & IN_ISDIR == 0
+            || mask & (IN_CREATE | IN_MOVED_TO) == 0
+            || lib.event_matches_filter(&event);
+        if !report && !o.monitor {
+            continue;
+        }
+        if report && o.quiet < 2 && mask & orig_events != 0 {
+            output_event(&mut lib, &o, &event);
         }
 
         // TODO: replace filename of renamed filesystem watch entries

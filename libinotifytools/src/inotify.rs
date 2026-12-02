@@ -1508,21 +1508,13 @@ impl Inotifytools {
 
             if self.regex.is_some() {
                 let mask = self.rd_u32(self.ret_off + 4) as i32;
-                // Skip regex filtering for directories in recursive mode
-                if self.recursive_watch != 0
+                // Keep new directories available for recursive watch bookkeeping.
+                let keep_for_recursion = self.recursive_watch != 0
                     && mask & IN_ISDIR != 0
-                    && mask & (IN_CREATE | IN_MOVED_TO) != 0
-                {
-                    // Allow directory events through when watching recursively
-                } else {
+                    && mask & (IN_CREATE | IN_MOVED_TO) != 0;
+                if !keep_for_recursion {
                     let ev = self.current_event();
-                    let mut match_name = NString::new();
-                    self.snprintf(&mut match_name, MAX_STRLEN as c_int, &ev, Some(b"%w%f"));
-                    let s = cstring(match_name.as_bytes());
-                    let re = self.regex.as_ref().unwrap();
-                    let matched =
-                        unsafe { sys::regexec(&*re.0, s.as_ptr(), 0, ptr::null_mut(), 0) } == 0;
-                    if matched != self.invert_regexp {
+                    if !self.event_matches_filter(&ev) {
                         continue;
                     }
                 }
@@ -1746,6 +1738,20 @@ impl Inotifytools {
         recursive: c_int,
     ) -> bool {
         self.do_ignore_events_by_regex(pattern, flags, true, recursive)
+    }
+
+    /// Test the event path against the installed filter, without the exception
+    /// for directory events needed to maintain recursive watches.
+    pub fn event_matches_filter(&mut self, event: &Event) -> bool {
+        if self.regex.is_none() {
+            return true;
+        }
+        let mut match_name = NString::new();
+        self.snprintf(&mut match_name, MAX_STRLEN as c_int, event, Some(b"%w%f"));
+        let path = cstring(match_name.as_bytes());
+        let re = self.regex.as_ref().unwrap();
+        let matched = unsafe { sys::regexec(&*re.0, path.as_ptr(), 0, ptr::null_mut(), 0) } == 0;
+        matched == self.invert_regexp
     }
 
     // ----------------------------------------------------------------
