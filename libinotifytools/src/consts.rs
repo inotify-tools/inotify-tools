@@ -29,6 +29,7 @@ pub const IN_ONESHOT: i32 = 0x8000_0000_u32 as i32;
 pub const FS_ALL_EVENTS: i32 = IN_ALL_EVENTS & !(IN_DELETE_SELF | IN_MOVE_SELF);
 /// Legacy fanotify events. A mount mark does not report create, delete, or move.
 pub const FAN_ALL_EVENTS: i32 = IN_ACCESS | IN_MODIFY | IN_CLOSE | IN_OPEN;
+
 pub const IN_ALL_EVENTS: i32 = IN_ACCESS
     | IN_MODIFY
     | IN_ATTRIB
@@ -41,3 +42,8 @@ pub const IN_ALL_EVENTS: i32 = IN_ACCESS
     | IN_DELETE
     | IN_DELETE_SELF
     | IN_MOVE_SELF;
+
+/// Whether an event announces a directory that was created or moved in.
+pub fn is_new_directory_event(mask: i32) -> bool {
+    mask & IN_ISDIR != 0 && mask & (IN_CREATE | IN_MOVED_TO) != 0
+}

@@ -1509,9 +1509,7 @@ impl Inotifytools {
             if self.regex.is_some() {
                 let mask = self.rd_u32(self.ret_off + 4) as i32;
                 // Keep new directories available for recursive watch bookkeeping.
-                let keep_for_recursion = self.recursive_watch != 0
-                    && mask & IN_ISDIR != 0
-                    && mask & (IN_CREATE | IN_MOVED_TO) != 0;
+                let keep_for_recursion = self.recursive_watch != 0 && is_new_directory_event(mask);
                 if !keep_for_recursion {
                     let ev = self.current_event();
                     if !self.event_matches_filter(&ev) {

@@ -322,8 +322,7 @@ fn real_main() -> i32 {
         let report = !has_include
             || !o.monitor
             || !recursive
-            || mask & IN_ISDIR == 0
-            || mask & (IN_CREATE | IN_MOVED_TO) == 0
+            || !is_new_directory_event(mask)
             || lib.event_matches_filter(&event);
         if report && o.quiet < 2 && mask & orig_events != 0 {
             output_event(&mut lib, &o, &event);

@@ -8,6 +8,8 @@ start_watch() {
     watchdir=$1
     shift
     mkdir "$watchdir" || return 1
+    # Discard the previous watcher's readiness line before starting a new one.
+    rm -f actual error || return 1
     ../../src/inotifywait --inotify --timeout 2 --event CREATE "$@" \
         "$watchdir" >actual 2>error &
     watcher=$!
