@@ -29,6 +29,15 @@ inotifywait, fsnotifywait \- wait for changes to files using inotify or fanotify
 <file> [ ... ]
 
 
+.B inotifywait
+.RB [ \-PqI ]
+.RB [ \-t " <seconds>" ]
+.RB [ \-\-oneshot ]
+.B \-\-exists
+<true|false>
+.RB [ \-\-type " <type>" ]
+<path>
+
 .SH DESCRIPTION
 .B inotifywait
 efficiently waits for changes to files using Linux's
@@ -97,6 +106,28 @@ Read filenames to watch or exclude from a file, one filename per line.  If
 filenames begin with @ they are excluded as described above.  If <file> is `-',
 filenames are read from standard input.  Use this option if you need to watch
 too many files to pass in as command line arguments.
+.TP
+.B \-\-oneshot
+Exit after one event or when a path condition is met. This is the default.
+Incompatible with \-\-monitor and \-\-daemon.
+.TP
+.B \-\-exists <true|false>
+Wait for exactly one path to exist (true) or be absent (false).
+Exit successfully immediately if the condition already holds.
+Otherwise, watch for changes, including creation of missing parent directories.
+No event is printed. The timeout applies to the entire wait.
+Both inotifywait and fsnotifywait use inotify for this option.
+It implies \-\-oneshot and cannot be combined with recursive watches,
+\-\-fromfile, \-\-outfile, exclusions, event selection, regular expression filters,
+fanotify, mount or filesystem watches, or event formatting options.
+.TP
+.B \-\-type <type>
+With \-\-exists, count a path as existing only if its type matches
+file (regular file), dir, symlink, socket, fifo, block or char.
+For example, \-\-exists false \-\-type dir succeeds if the path is
+absent or names a regular file.
+By default, symbolic links are followed and dangling links count as absent.
+With \-P or \-\-type symlink, test the link itself.
 .TP
 .B \-m, \-\-monitor
 Instead of exiting after receiving a single event, execute indefinitely.  The
@@ -257,8 +288,7 @@ Watch entire mount of any directories passed as arguments using fanotify.
 .SH "EXIT STATUS"
 .TP
 .B 0
-The program executed successfully, and an event occurred which was being
-listened for.
+The requested event occurred or the requested path condition was met.
 .TP
 .B 1
 An error occurred in execution of the program, or an event occurred which was
@@ -269,7 +299,8 @@ filesystem containing a watched file being unmounted.
 .B 2
 The
 .B \-t
-option was used and an event did not occur in the specified interval of time.
+option was used and the wait timed out before the requested event occurred
+or the path condition was met.
 
 .SH EVENTS
 The following events are valid for use with the
