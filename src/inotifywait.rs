@@ -432,7 +432,7 @@ fn parse_opts(g: &mut GetOpt, o: &mut Opts) -> Option<Vec<Vec<u8>>> {
     while curr_opt != OPT_ERR && curr_opt != OPT_END {
         let opt = curr_opt as u8;
         // Track explicit options, including -F even if later overridden by -I.
-        if !matches!(opt, b'1' | b'x' | b'y' | b'q' | b't' | b'P' | b'o' | b's' | b'I') {
+        if !matches!(opt, b'1' | b'x' | b'y' | b'q' | b't' | b'P' | b's' | b'I') {
             conflict = LONG_OPTS.iter().find(|entry| entry.2 == opt);
         }
         match opt {

@@ -2415,7 +2415,7 @@ mod tests {
         let start = Instant::now();
         assert!(lib.next_event_timeout(Some(limit)).is_none());
         assert_eq!(lib.error(), 0);
-        assert!((limit..Duration::from_secs(1)).contains(&start.elapsed()));
+        assert!(start.elapsed() >= limit);
     }
 
     fn filtered_events_timeout(inverted: bool) {

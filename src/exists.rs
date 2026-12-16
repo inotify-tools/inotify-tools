@@ -121,18 +121,20 @@ fn watches(path: &Path, follow: bool) -> io::Result<Vec<Watch>> {
                 break;
             }
             // Links have already been resolved as needed. Never follow a
-            // replacement link that races with inotify_add_watch.
+            // replacement link that races with inotify_add_watch, and ensure
+            // directory prefixes cannot attach to a swapped non-directory.
             let watch = Watch {
                 path: prefix.clone(),
                 dev: meta.dev(),
                 ino: meta.ino(),
-                mask: SELF_EVENTS | IN_DONT_FOLLOW,
+                mask: SELF_EVENTS | IN_DONT_FOLLOW | IN_ONLYDIR,
             };
             if last || !meta.is_dir() {
                 if let Some(parent) = result.last_mut() {
                     parent.mask |= CHILD_EVENTS;
+                } else if meta.is_dir() {
+                    result.push(watch);
                 }
-                result.push(watch);
                 return Ok(result);
             }
             result.push(watch);
@@ -210,7 +212,13 @@ fn wait_for_path(o: &Opts, path: &Path, wanted: bool) -> io::Result<i32> {
             return Ok(EXIT_TIMEOUT);
         }
         match lib.next_event_timeout(remaining) {
-            Some(event) if event.mask as i32 & (IN_IGNORED | IN_Q_OVERFLOW) != 0 => active = None,
+            Some(event)
+                if event.mask as i32
+                    & (IN_IGNORED | IN_Q_OVERFLOW | IN_MOVE_SELF | IN_DELETE_SELF)
+                    != 0 =>
+            {
+                active = None;
+            }
             Some(_) => {}
             None if lib.error() == 0 => return Ok(EXIT_TIMEOUT),
             None => return Err(io::Error::from_raw_os_error(lib.error())),

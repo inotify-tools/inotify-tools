@@ -34,10 +34,10 @@ finish_wait() {
     test "$status" -eq "${1:-0}" && test_must_be_empty actual
 }
 
-test_expect_success 'already satisfied conditions return silently and honor outfile' '
+test_expect_success 'already satisfied conditions return silently' '
     touch present &&
-    "$tool" --oneshot --exists true -t 1 -o log present 2>error &&
-    test_must_be_empty log &&
+    "$tool" --oneshot --exists true -t 1 present >actual 2>error &&
+    test_must_be_empty actual &&
     test_must_be_empty error &&
     "$tool" --oneshot --exists false -t 1 absent &&
     "$tool" --exists false -t 1 present/ &&
@@ -190,10 +190,28 @@ test_expect_success 'invalid values and path counts' '
     test_expect_code 1 "$tool" --exists true -t -1 present
 '
 
+test_expect_success 'unreadable leaf file can be watched for removal' '
+    touch unreadable &&
+    chmod 000 unreadable &&
+    test_when_finished "chmod 600 unreadable 2>/dev/null; rm -f unreadable; :" &&
+    start_wait --exists false unreadable &&
+    rm -f unreadable &&
+    finish_wait
+'
+
+test_expect_success 'unfollowed symlink with unmet type waits until replaced' '
+    ln -s nonexistent typed-link &&
+    test_when_finished "rm -f typed-link; :" &&
+    start_wait -P --exists true --type file typed-link &&
+    rm typed-link &&
+    touch typed-link &&
+    finish_wait
+'
+
 test_expect_success 'incompatible options' '
     test_expect_code 1 "$tool" --monitor --oneshot present &&
     test_expect_code 1 "$tool" --oneshot -d present &&
-    for opt in -m -d -r -F -S -M -c --no-newline @other --fromfile=present \
+    for opt in -m -d -r -F -S -M -c --outfile=log --no-newline @other --fromfile=present \
         --event=create --exclude=x --excludei=x --include=x --includei=x --format=x --timefmt=x
     do
         test_expect_code 1 "$tool" --exists true "$opt" present || return 1
