@@ -1337,6 +1337,13 @@ impl Inotifytools {
         self.next_events(timeout, 1)
     }
 
+    /// Wait for one event with subsecond precision. None blocks indefinitely,
+    /// and a zero duration polls without blocking. See [`Inotifytools::error`]
+    /// to distinguish a timeout from an error.
+    pub fn next_event_timeout(&mut self, timeout: Option<Duration>) -> Option<Event> {
+        self.next_events_raw_timeout(timeout, 1).then(|| self.current_event())
+    }
+
     /// Get the next event, waiting until roughly `num_events` events are
     /// available.  `timeout` in seconds; negative blocks.
     pub fn next_events(&mut self, timeout: c_long, num_events: c_int) -> Option<Event> {
@@ -1349,6 +1356,11 @@ impl Inotifytools {
 
     /// Advance to the next event; on success it is at `self.ret_off`.
     pub(crate) fn next_events_raw(&mut self, timeout: c_long, num_events: c_int) -> bool {
+        let limit = (timeout >= 0).then(|| Duration::from_secs(timeout as u64));
+        self.next_events_raw_timeout(limit, num_events)
+    }
+
+    fn next_events_raw_timeout(&mut self, timeout: Option<Duration>, num_events: c_int) -> bool {
         self.assert_init();
         niceassert!(
             num_events <= MAX_EVENTS as c_int,
@@ -1392,26 +1404,26 @@ impl Inotifytools {
             }
 
             if !buffered {
-                let remaining = if timeout > 0 {
-                    match time_left(started, timeout) {
+                let remaining = match timeout {
+                    None | Some(Duration::ZERO) => Duration::ZERO,
+                    Some(limit) => match time_left(started, limit) {
                         Some(left) => left,
                         None => return false,
-                    }
-                } else {
-                    Duration::ZERO
+                    },
                 };
                 let ts = libc::timespec {
                     tv_sec: remaining.as_secs() as _,
                     tv_nsec: remaining.subsec_nanos() as _,
                 };
                 let mut pfd = libc::pollfd { fd: self.fd, events: libc::POLLIN, revents: 0 };
-                let tsp = if timeout < 0 { ptr::null() } else { &ts as *const libc::timespec };
+                let tsp =
+                    if timeout.is_none() { ptr::null() } else { &ts as *const libc::timespec };
                 let rc = unsafe { libc::ppoll(&mut pfd, 1, tsp, ptr::null()) };
-                if rc < 0 {
-                    self.error = errno();
-                    return false;
-                } else if rc == 0 {
-                    // timeout
+                if rc <= 0 {
+                    // Leave error at zero for a timeout.
+                    if rc < 0 {
+                        self.error = errno();
+                    }
                     return false;
                 }
 
@@ -1426,12 +1438,9 @@ impl Inotifytools {
                     if rc != 0 || bytes_to_read as usize >= EVENT_SIZE * num_events as usize {
                         break;
                     }
-                    if timeout == 0 {
-                        return false;
-                    }
                     let mut pause = Duration::from_millis(10);
-                    if timeout > 0 {
-                        match time_left(started, timeout) {
+                    if let Some(limit) = timeout {
+                        match time_left(started, limit) {
                             Some(left) => pause = pause.min(left),
                             None => return false,
                         }
@@ -1443,7 +1452,7 @@ impl Inotifytools {
                     }
                     // A pause can overrun under load. Leave even a newly full
                     // batch queued if the original deadline has expired.
-                    if timeout > 0 && time_left(started, timeout).is_none() {
+                    if timeout.map_or(false, |limit| time_left(started, limit).is_none()) {
                         return false;
                     }
                 }
@@ -2131,12 +2140,10 @@ impl Inotifytools {
     }
 }
 
-/// Time left of a positive `timeout` (seconds) that began at `started`, or
+/// Time left of a positive `timeout` that began at `started`, or
 /// `None` once it has run out.
-fn time_left(started: Instant, timeout: c_long) -> Option<Duration> {
-    Duration::from_secs(timeout as u64)
-        .checked_sub(started.elapsed())
-        .filter(|left| !left.is_zero())
+fn time_left(started: Instant, timeout: Duration) -> Option<Duration> {
+    timeout.checked_sub(started.elapsed()).filter(|left| !left.is_zero())
 }
 
 /// `strncpy(&buf[ind], src, n)`: copy `src` and zero-fill up to `n` bytes.
@@ -2398,6 +2405,17 @@ mod tests {
         assert!(produced, "the event producer failed");
         assert!(status.map_or(false, |s| s.success()), "next_event(0) did not deliver the event");
         assert!(reaped.is_ok());
+    }
+
+    #[test]
+    fn subsecond_event_timeout() {
+        let mut lib = Inotifytools::new();
+        assert!(lib.initialize());
+        let limit = Duration::from_millis(75);
+        let start = Instant::now();
+        assert!(lib.next_event_timeout(Some(limit)).is_none());
+        assert_eq!(lib.error(), 0);
+        assert!((limit..Duration::from_secs(1)).contains(&start.elapsed()));
     }
 
     fn filtered_events_timeout(inverted: bool) {

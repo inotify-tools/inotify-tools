@@ -1,10 +1,12 @@
 //! inotifywait - wait for changes to files using inotify (or fanotify).
 
 mod common;
+mod exists;
 
 use std::ffi::CString;
 
 use common::*;
+use exists::PathType;
 use inotifytools::cio::{self, cstring, errno, strerror};
 use inotifytools::consts::*;
 use inotifytools::{cat, ceprint, cprint, Event, Inotifytools, WatchScope, MAX_STRLEN};
@@ -14,6 +16,8 @@ use libc::{c_int, c_long};
 struct Opts {
     events: i32,
     monitor: bool,
+    exists: Option<bool>,
+    path_type: Option<PathType>,
     quiet: i32,
     timeout: c_long,
     recursive: i32,
@@ -128,6 +132,69 @@ fn redirect(path: &CString, flags: c_int, mode: libc::c_uint, target: c_int) -> 
     true
 }
 
+fn prepare_output(o: &Opts) -> bool {
+    // Daemonize - BSD double-fork approach
+    if o.daemon {
+        let outfile = o.outfile.as_deref().unwrap_or_default();
+        let coutfile = cstring(outfile);
+        // Absolute path for outfile before entering the child.
+        let mut buf = vec![0u8; libc::PATH_MAX as usize + 1];
+        if unsafe { libc::realpath(coutfile.as_ptr(), buf.as_mut_ptr().cast()) }.is_null() {
+            ceprint!(strerror(errno()), ": ", outfile, "\n");
+            return false;
+        }
+        let logfile = cstring(&buf);
+
+        if unsafe { inotifytools::sys::daemon(0, 0) } != 0 {
+            ceprint!("Failed to daemonize!\n");
+            return false;
+        }
+
+        // Redirect stdin from /dev/null
+        let devnull = CString::new("/dev/null").unwrap();
+        redirect(&devnull, libc::O_RDONLY, 0, libc::STDIN_FILENO);
+
+        // Redirect stdout to a file
+        if !redirect(
+            &logfile,
+            libc::O_WRONLY | libc::O_CREAT | libc::O_APPEND,
+            0o600,
+            libc::STDOUT_FILENO,
+        ) {
+            ceprint!("Failed to open output file ", logfile, "\n");
+            return false;
+        }
+
+        // Redirect stderr to /dev/null
+        redirect(&devnull, libc::O_WRONLY, 0, libc::STDERR_FILENO);
+    } else if let Some(outfile) = &o.outfile {
+        // Redirect stdout to a file if specified
+        let c = cstring(outfile);
+        if !redirect(
+            &c,
+            libc::O_WRONLY | libc::O_CREAT | libc::O_APPEND,
+            0o600,
+            libc::STDOUT_FILENO,
+        ) {
+            ceprint!("Failed to open output file ", outfile, "\n");
+            return false;
+        }
+    }
+
+    let sysl = o.syslog;
+    if sysl {
+        unsafe {
+            libc::openlog(
+                b"inotifywait\0".as_ptr().cast(),
+                libc::LOG_CONS | libc::LOG_PID | libc::LOG_NDELAY,
+                libc::LOG_DAEMON,
+            )
+        };
+    }
+
+    true
+}
+
 fn main() {
     std::process::exit(real_main());
 }
@@ -148,6 +215,34 @@ fn real_main() -> i32 {
             return EXIT_FAILURE;
         }
     };
+    let list = match construct_path_list(&args, o.fromfile.as_deref()) {
+        Some(v) => v,
+        None => {
+            return EXIT_FAILURE;
+        }
+    };
+
+    if o.exists.is_some() && !list.exclude_files.is_empty() {
+        ceprint!("--exists cannot be combined with @<file> exclusions.\n");
+        return EXIT_FAILURE;
+    }
+    if list.watch_files.is_empty() {
+        ceprint!("No files specified to watch!\n");
+        return EXIT_FAILURE;
+    }
+
+    if o.exists.is_some() && list.watch_files.len() > 1 {
+        ceprint!("--exists supports watching a single path.\n");
+        return EXIT_FAILURE;
+    }
+
+    if let Some(wanted) = o.exists {
+        if !prepare_output(&o) {
+            return EXIT_FAILURE;
+        }
+        return exists::wait(&o, &list.watch_files[0], wanted);
+    }
+
     let scope = o.scope.unwrap_or_default();
 
     let mut lib = Inotifytools::new();
@@ -191,77 +286,10 @@ fn real_main() -> i32 {
         events |= IN_ISDIR;
     }
 
-    let list = match construct_path_list(&args, o.fromfile.as_deref()) {
-        Some(v) => v,
-        None => {
-            return EXIT_FAILURE;
-        }
-    };
-
-    if list.watch_files.is_empty() {
-        ceprint!("No files specified to watch!\n");
+    if !prepare_output(&o) {
         return EXIT_FAILURE;
     }
-
-    // Daemonize - BSD double-fork approach
-    if o.daemon {
-        let outfile = o.outfile.as_deref().unwrap_or_default();
-        let coutfile = cstring(outfile);
-        // Absolute path for outfile before entering the child.
-        let mut buf = vec![0u8; libc::PATH_MAX as usize + 1];
-        if unsafe { libc::realpath(coutfile.as_ptr(), buf.as_mut_ptr().cast()) }.is_null() {
-            ceprint!(strerror(errno()), ": ", outfile, "\n");
-            return EXIT_FAILURE;
-        }
-        let logfile = cstring(&buf);
-
-        if unsafe { inotifytools::sys::daemon(0, 0) } != 0 {
-            ceprint!("Failed to daemonize!\n");
-            return EXIT_FAILURE;
-        }
-
-        // Redirect stdin from /dev/null
-        let devnull = CString::new("/dev/null").unwrap();
-        redirect(&devnull, libc::O_RDONLY, 0, libc::STDIN_FILENO);
-
-        // Redirect stdout to a file
-        if !redirect(
-            &logfile,
-            libc::O_WRONLY | libc::O_CREAT | libc::O_APPEND,
-            0o600,
-            libc::STDOUT_FILENO,
-        ) {
-            ceprint!("Failed to open output file ", logfile, "\n");
-            return EXIT_FAILURE;
-        }
-
-        // Redirect stderr to /dev/null
-        redirect(&devnull, libc::O_WRONLY, 0, libc::STDERR_FILENO);
-    } else if let Some(outfile) = &o.outfile {
-        // Redirect stdout to a file if specified
-        let c = cstring(outfile);
-        if !redirect(
-            &c,
-            libc::O_WRONLY | libc::O_CREAT | libc::O_APPEND,
-            0o600,
-            libc::STDOUT_FILENO,
-        ) {
-            ceprint!("Failed to open output file ", outfile, "\n");
-            return EXIT_FAILURE;
-        }
-    }
-
     let sysl = o.syslog;
-    if sysl {
-        unsafe {
-            libc::openlog(
-                b"inotifywait\0".as_ptr().cast(),
-                libc::LOG_CONS | libc::LOG_PID | libc::LOG_NDELAY,
-                libc::LOG_DAEMON,
-            )
-        };
-    }
-
     if o.quiet == 0 {
         if scope != WatchScope::Inode {
             output_error(sysl, cat!("Setting up ", scope.name(), " watches.\n"));
@@ -360,6 +388,9 @@ const OPT_STRING: &str = "mrhcdsPqt:fo:e:IFMS";
 const LONG_OPTS: &[LongOpt] = &[
     ("help", false, b'h'),
     ("event", true, b'e'),
+    ("oneshot", false, b'1'),
+    ("exists", true, b'x'),
+    ("type", true, b'y'),
     ("monitor", false, b'm'),
     ("quiet", false, b'q'),
     ("timeout", true, b't'),
@@ -395,9 +426,34 @@ fn parse_opts(g: &mut GetOpt, o: &mut Opts) -> Option<Vec<Vec<u8>>> {
 
     let arg = |g: &GetOpt| g.optarg().map(|a| a.to_bytes().to_vec());
 
+    let mut oneshot = false;
+    let mut conflict = None;
     let mut curr_opt = g.next();
     while curr_opt != OPT_ERR && curr_opt != OPT_END {
-        match curr_opt as u8 {
+        let opt = curr_opt as u8;
+        // Track explicit options, including -F even if later overridden by -I.
+        if !matches!(opt, b'1' | b'x' | b'y' | b'q' | b't' | b'P' | b'o' | b's' | b'I') {
+            conflict = LONG_OPTS.iter().find(|entry| entry.2 == opt);
+        }
+        match opt {
+            b'1' => oneshot = true,
+            b'x' => {
+                o.exists = match g.optarg()?.to_bytes() {
+                    b"true" => Some(true),
+                    b"false" => Some(false),
+                    _ => {
+                        ceprint!("--exists requires true or false.\n");
+                        return None;
+                    }
+                };
+            }
+            b'y' => {
+                o.path_type = PathType::parse(g.optarg()?.to_bytes());
+                if o.path_type.is_none() {
+                    ceprint!("--type requires file, dir, symlink, socket, fifo, block or char.\n");
+                    return None;
+                }
+            }
             b'h' => {
                 print_help(&help_name(g));
                 return None;
@@ -465,6 +521,20 @@ fn parse_opts(g: &mut GetOpt, o: &mut Opts) -> Option<Vec<Vec<u8>>> {
         curr_opt = g.next();
     }
 
+    if oneshot && o.monitor {
+        ceprint!("--oneshot cannot be combined with --monitor or --daemon.\n");
+        return None;
+    }
+    if o.exists.is_some() {
+        if let Some((name, _, _)) = conflict {
+            ceprint!("--exists cannot be combined with --", *name, ".\n");
+            return None;
+        }
+    } else if o.path_type.is_some() {
+        ceprint!("--type requires --exists.\n");
+        return None;
+    }
+
     if let Some(f) = &mut o.format {
         if !o.no_newline {
             f.push(b'\n');
@@ -526,6 +596,14 @@ fn print_help(tool_name: &[u8]) {
     cprint!("Usage: ", t, " [ options ] file1 [ file2 ] [ file3 ] [ ... ]\n");
     cprint!("Options:\n");
     cprint!("\t-h|--help     \tShow this help text.\n");
+    cprint!("\t--oneshot     \tExit after one event (default, incompatible with -m or -d).\n");
+    cprint!(
+        "\t--exists <true|false>\n",
+        "\t              \tWait for one path to exist or be absent, without event output.\n"
+    );
+    cprint!(
+        "\t--type <type> \tWith --exists, match file, dir, symlink, socket, fifo, block or char.\n"
+    );
     cprint!("\t@<file>       \tExclude the specified file from being watched.\n");
     cprint!(
         "\t--exclude <pattern>\n",
@@ -597,11 +675,64 @@ fn print_help(tool_name: &[u8]) {
         "\t\tlistened for.\n\n"
     );
     cprint!("Exit status:\n");
-    cprint!("\t", EXIT_SUCCESS, "  -  An event you asked to watch for was received.\n");
+    cprint!(
+        "\t",
+        EXIT_SUCCESS,
+        "  -  The requested event occurred or the path condition was met.\n"
+    );
     cprint!("\t", EXIT_FAILURE, "  -  An event you did not ask to watch for was received\n");
     cprint!("\t      (usually delete_self or unmount), or some error occurred.\n");
-    cprint!("\t", EXIT_TIMEOUT, "  -  The --timeout option was given and no events occurred\n");
+    cprint!(
+        "\t",
+        EXIT_TIMEOUT,
+        "  -  The --timeout option was given and the wait did not finish\n"
+    );
     cprint!("\t      in the specified interval of time.\n\n");
     cprint!("Events:\n");
     print_event_descriptions();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::Path;
+
+    #[test]
+    fn path_prefixes() {
+        for (input, expected) in [
+            ("/", vec!["/"]),
+            ("///", vec!["/"]),
+            (".", vec!["."]),
+            ("/a//b/c///", vec!["/", "/a", "/a/b", "/a/b/c"]),
+            ("a/b/c", vec![".", "a", "a/b", "a/b/c"]),
+            ("./a//./b/", vec![".", "a", "a/b"]),
+            ("a/../b", vec![".", "a", "a/..", "a/../b"]),
+        ] {
+            assert_eq!(
+                exists::ancestor_prefixes(Path::new(input)),
+                expected.iter().map(Path::new).collect::<Vec<_>>()
+            );
+        }
+    }
+
+    #[test]
+    fn path_types() {
+        let kinds = [
+            ("file", libc::S_IFREG),
+            ("dir", libc::S_IFDIR),
+            ("symlink", libc::S_IFLNK),
+            ("socket", libc::S_IFSOCK),
+            ("fifo", libc::S_IFIFO),
+            ("block", libc::S_IFBLK),
+            ("char", libc::S_IFCHR),
+        ];
+        for (name, mode) in kinds {
+            let kind = PathType::parse(name.as_bytes()).unwrap();
+            for (_, other) in kinds {
+                assert_eq!(kind.matches(other | 0o755), mode == other);
+            }
+        }
+        assert_eq!(PathType::parse(b"File"), None);
+        assert_eq!(PathType::parse(b""), None);
+    }
 }
