@@ -36,6 +36,30 @@ jobs:
     - name: build_and_test_multi
       run: ./build_and_test.sh clean && ./build_and_test_multi.sh clean
 
+  msrv:
+    name: MSRV (Rust 1.63.0)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+    - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+      with:
+        fetch-depth: 0
+        persist-credentials: false
+    # Vendor locked dependencies with stable Cargo (sparse index) so Rust 1.63
+    # does not need to clone the legacy git crates.io index.
+    - uses: dtolnay/rust-toolchain@4be7066ada62dd38de10e7b70166bc74ed198c30 # stable
+    - name: Vendor locked crates
+      run: |
+        mkdir -p "${CARGO_HOME:-$HOME/.cargo}"
+        cargo vendor --locked "$RUNNER_TEMP/vendor" > "${CARGO_HOME:-$HOME/.cargo}/config.toml"
+    - uses: dtolnay/rust-toolchain@080fac4468f730162e7a75613736e6bc512ac8b6 # 1.63.0
+    - name: Build and run Cargo tests with MSRV
+      run: |
+        set -euo pipefail
+        rustc --version | grep -q '^rustc 1\.63\.0 '
+        make -j"$(nproc)" PROFILE=dev CARGOFLAGS="--offline --locked"
+        make cargo-test PROFILE=dev CARGOFLAGS="--offline --locked"
+
   # The release assets, built on every push and PR: the source tarball
   # (make dist), and static tools plus the library built from that tarball,
   # which also proves it builds without git.
@@ -119,7 +143,7 @@ jobs:
 
   release:
     # Everything must be green first.
-    needs: [tag, ubuntu-2204-multi, ubuntu-2404-multi, binaries]
+    needs: [tag, ubuntu-2204-multi, ubuntu-2404-multi, msrv, binaries]
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     if: github.ref == 'refs/heads/master' && github.event_name == 'push'

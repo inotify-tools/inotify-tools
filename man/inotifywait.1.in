@@ -117,6 +117,8 @@ Exit successfully immediately if the condition already holds.
 Otherwise, watch for changes, including creation of missing parent directories.
 No event is printed. The timeout applies to the entire wait.
 Both inotifywait and fsnotifywait use inotify for this option.
+Because inotify does not report mount events, a wait can miss a path
+appearing via a new mount.
 It implies \-\-oneshot and cannot be combined with recursive watches,
 \-\-fromfile, \-\-outfile, exclusions, event selection, regular expression filters,
 fanotify, mount or filesystem watches, or event formatting options.
