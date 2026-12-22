@@ -2,6 +2,7 @@
 
 test_description='Include filters report matching directory events'
 
+. ./watch-common.sh
 . ./sharness.sh
 
 start_watch() {
@@ -24,23 +25,6 @@ start_watch() {
         :
     ' || return 1
     wait_for_line 'Watches established.' error
-}
-
-wait_for_line() {
-    attempts=0
-    until grep -Fxq "$1" "$2"; do
-        kill -0 "$watcher" 2>/dev/null || return 1
-        attempts=$((attempts + 1))
-        test "$attempts" -lt 100 || return 1
-        sleep 0.01
-    done
-}
-
-finish_watch() {
-    wait "$watcher"
-    status=$?
-    watcher=
-    test "$status" -eq "$1"
 }
 
 test_expect_success 'report a matching directory creation with include' '
