@@ -3,7 +3,7 @@
 //! pointers stay valid exactly as long as they did in C.
 
 use std::collections::btree_map::Entry;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::ffi::{CStr, CString};
 use std::mem;
 use std::ptr;
@@ -266,6 +266,8 @@ pub struct Inotifytools {
     next_id: u64,
     next_fanotify_wd: i32,
     by_wd: BTreeMap<i32, u64>,
+    /// Watches missing from `by_wd`, such as a second name for the same file.
+    extra_ids: BTreeSet<(i32, u64)>,
     by_fid: FidMap,
     by_filename: BTreeMap<Vec<u8>, u64>,
 
@@ -282,6 +284,8 @@ pub struct Inotifytools {
     bytes: isize,
     this_bytes: isize,
     ret_off: usize,
+    /// Descriptor from the last `IN_IGNORED`, forgotten on the next read.
+    ignored_wd: Option<i32>,
 
     // Storage handed out by pointer through the C API.
     evstr: Box<[u8; 1024]>,
@@ -320,6 +324,7 @@ impl Inotifytools {
             next_id: 1,
             next_fanotify_wd: 0,
             by_wd: BTreeMap::new(),
+            extra_ids: BTreeSet::new(),
             by_fid: BTreeMap::new(),
             by_filename: BTreeMap::new(),
             timefmt: None,
@@ -331,6 +336,7 @@ impl Inotifytools {
             bytes: 0,
             this_bytes: 0,
             ret_off: 0,
+            ignored_wd: None,
             evstr: Box::new([0; 1024]),
             fidname: Box::new([0; FIDNAME_SIZE]),
             print_out: Some(NString::new()),
@@ -406,10 +412,14 @@ impl Inotifytools {
         self.error = 0;
         self.timefmt = None;
         self.regex = None;
+        // Descriptors start over, so unread events must not reach a new session.
+        self.first_byte = 0;
+        self.ignored_wd = None;
 
         self.by_wd.clear();
         self.by_fid.clear();
         self.by_filename.clear();
+        self.extra_ids.clear();
         self.watches.clear();
     }
 
@@ -449,7 +459,8 @@ impl Inotifytools {
     }
 
     /// Register a new watch.  Like the original red-black tree insertion, an
-    /// existing entry with the same key in any index is kept (not replaced).
+    /// existing entry with the same key in any index is kept (not replaced),
+    /// except for a filename that now belongs to another inotify watch.
     /// Returns the watch descriptor assigned.
     fn create_watch(
         &mut self,
@@ -498,14 +509,29 @@ impl Inotifytools {
                 inserted = true;
             }
         }
-        if let Entry::Vacant(e) = self.by_filename.entry(w.filename.to_bytes().to_vec()) {
-            e.insert(id);
+        let name = w.filename.to_bytes();
+        let holder = self.watch_from_filename(name).map(|id| self.watch(id).wd);
+        if holder.map_or(true, |old| w.fid.is_none() && old != wd) {
+            self.take_filename(name, id);
             inserted = true;
         }
         if inserted {
+            if self.watch_from_wd(wd) != Some(id) {
+                self.extra_ids.insert((wd, id));
+            }
             self.watches.insert(id, w);
         }
         Some(wd)
+    }
+
+    /// Give a filename to a watch.  A watch that only had this name is freed.
+    fn take_filename(&mut self, name: &[u8], id: u64) {
+        if let Some(old) = self.by_filename.insert(name.to_vec(), id) {
+            let wd = self.watch(old).wd;
+            if old != id && self.extra_ids.remove(&(wd, old)) {
+                self.watches.remove(&old);
+            }
+        }
     }
 
     /// Remove a watch from all indexes (by key, like the original) and
@@ -513,14 +539,34 @@ impl Inotifytools {
     fn destroy_watch(&mut self, id: u64) {
         let w = self.watch(id);
         let (wd, name) = (w.wd, w.filename.to_bytes().to_vec());
-        self.by_wd.remove(&wd);
+        self.extra_ids.remove(&(wd, id));
+        if let Some(first) = self.by_wd.remove(&wd).filter(|&first| first != id) {
+            self.extra_ids.insert((wd, first));
+        }
         #[cfg(target_os = "linux")]
         if let Some(f) = &self.watch(id).fid {
             let key = FidKey::new(f);
             self.by_fid.remove(&key);
         }
-        self.by_filename.remove(&name);
+        // A newer watch may have taken over the name.
+        if self.by_filename.get(&name) == Some(&id) {
+            self.by_filename.remove(&name);
+        }
         self.watches.remove(&id);
+    }
+
+    /// Forget the watch the kernel dropped with the last `IN_IGNORED`.
+    fn drop_ignored_watch(&mut self) {
+        let wd = match self.ignored_wd.take() {
+            // The final statistics still list deleted files.
+            Some(wd) if !self.collect_stats => wd,
+            _ => return,
+        };
+        let extra = self.extra_ids.range((wd, 0)..=(wd, u64::MAX)).map(|&(_, id)| id);
+        let ids: Vec<u64> = self.watch_from_wd(wd).into_iter().chain(extra).collect();
+        for id in ids {
+            self.destroy_watch(id);
+        }
     }
 
     fn remove_inotify_watch(&mut self, id: u64) -> bool {
@@ -545,7 +591,12 @@ impl Inotifytools {
             self.by_filename.remove(&old);
         }
         let newname = cstring(newname);
-        self.by_filename.entry(newname.to_bytes().to_vec()).or_insert(id);
+        if self.fanotify_mode {
+            self.by_filename.entry(newname.to_bytes().to_vec()).or_insert(id);
+        } else {
+            // The rename replaced any file that had this name.
+            self.take_filename(newname.to_bytes(), id);
+        }
         self.watches.get_mut(&id).unwrap().filename = newname;
     }
 
@@ -698,7 +749,10 @@ impl Inotifytools {
                 }
             };
             let cur = w.filename.to_bytes();
-            if cur.starts_with(oldname) && cur != newname {
+            // Renaming "proj" doesn't rename its neighbour "proj-old".
+            let inside =
+                oldname.ends_with(b"/") || matches!(cur.get(oldname.len()), None | Some(b'/'));
+            if cur.starts_with(oldname) && inside && cur != newname {
                 let name = cat!(newname, &cur[oldname.len()..]);
                 self.rename_watch(id, &name);
             }
@@ -1377,6 +1431,7 @@ impl Inotifytools {
             #[allow(unused_mut)]
             let mut event_pid: pid_t = 0;
             self.error = 0;
+            self.drop_ignored_watch();
 
             let mut buffered = false;
             // first_byte is index into event buffer
@@ -1493,6 +1548,10 @@ impl Inotifytools {
             } else {
                 let len = self.rd_u32(self.ret_off + 12) as i32;
                 self.first_byte += EVENT_SIZE as i32 + len;
+                if self.rd_u32(self.ret_off + 4) & IN_IGNORED as u32 != 0 {
+                    // Keep the name available while the caller handles the event.
+                    self.ignored_wd = Some(self.rd_u32(self.ret_off) as i32);
+                }
             }
 
             self.bytes += self.this_bytes;
@@ -2563,6 +2622,106 @@ mod tests {
         assert!(lib.remove_watch_by_filename(&watched));
         assert_eq!(lib.get_num_watches(), 0);
         assert_eq!(lib.wd_from_filename(&watched), -1);
+        lib.cleanup();
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    fn new_session(tag: &str) -> (Inotifytools, String) {
+        let dir = std::env::temp_dir().join(format!("inotifytools_{}_{}", tag, std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut lib = Inotifytools::new();
+        assert!(lib.initialize());
+        (lib, dir.to_str().unwrap().to_string())
+    }
+
+    /// Watch a file, creating it if needed.
+    fn watch(lib: &mut Inotifytools, path: &str) -> i32 {
+        std::fs::write(path, b"").unwrap();
+        assert!(lib.watch_file(path.as_bytes(), IN_DELETE_SELF));
+        lib.wd_from_filename(path.as_bytes())
+    }
+
+    /// Read the events of deleted files, and check that nothing follows.
+    fn expect_deleted(lib: &mut Inotifytools, wds: &[i32]) {
+        for &wd in wds {
+            for mask in [IN_DELETE_SELF, IN_IGNORED] {
+                let event = lib.next_event(5).expect("no event");
+                assert_eq!((event.wd, event.mask), (wd, mask as u32));
+                assert!(!lib.filename_from_wd(wd).is_empty());
+            }
+        }
+        assert!(lib.next_event_timeout(Some(Duration::ZERO)).is_none());
+    }
+
+    #[test]
+    fn deleted_files_are_forgotten() {
+        let (mut lib, dir) = new_session("deleted");
+        let [a, b, c] = ["a", "b", "c"].map(|n| format!("{}/{}", dir, n));
+        let wd = watch(&mut lib, &a);
+        for _ in 0..2 {
+            // `b` is a file of its own, then a second name for `a`.
+            let other = watch(&mut lib, &b);
+            std::fs::remove_file(&b).unwrap();
+            expect_deleted(&mut lib, &[other]);
+            assert_eq!((lib.watches.len(), lib.extra_ids.len()), (1, 0));
+            std::fs::hard_link(&a, &b).unwrap();
+            assert_eq!(watch(&mut lib, &b), wd);
+            std::fs::remove_file(&b).unwrap();
+        }
+        // Four events are read at once.
+        let wds = [wd, watch(&mut lib, &c)];
+        std::fs::remove_file(&a).unwrap();
+        std::fs::remove_file(&c).unwrap();
+        expect_deleted(&mut lib, &wds);
+        assert!(lib.watches.is_empty() && lib.extra_ids.is_empty());
+        // Removing a watch by its renamed second name frees both names.
+        watch(&mut lib, &a);
+        std::fs::hard_link(&a, &b).unwrap();
+        watch(&mut lib, &b);
+        lib.set_filename_by_filename(b.as_bytes(), b"renamed");
+        assert!(lib.remove_watch_by_filename(b"renamed"));
+        assert_eq!(lib.next_event(5).unwrap().mask, IN_IGNORED as u32);
+        expect_deleted(&mut lib, &[]);
+        assert!(lib.watches.is_empty() && lib.extra_ids.is_empty());
+        assert_eq!(lib.get_num_watches(), 0);
+        // A new session gets none of the old one's events, read or not.
+        for events in [1, 2, 0] {
+            lib.cleanup();
+            assert!(lib.initialize());
+            let wd = watch(&mut lib, &c);
+            expect_deleted(&mut lib, &[]);
+            assert_eq!(lib.wd_from_filename(c.as_bytes()), wd);
+            std::fs::remove_file(&c).unwrap();
+            for _ in 0..events {
+                assert_eq!(lib.next_event(5).unwrap().wd, wd);
+            }
+        }
+        lib.cleanup();
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn reused_name_keeps_its_new_watch() {
+        let (mut lib, dir) = new_session("reused");
+        let names = ["a", "b", "a-old", "b-old"].map(|n| format!("{}/{}", dir, n));
+        let [a, b] = [&names[0], &names[1]];
+        let wds: Vec<i32> = names.iter().map(|n| watch(&mut lib, n)).collect();
+        // Created again before the old watch is forgotten.
+        std::fs::remove_file(a).unwrap();
+        let new = watch(&mut lib, a);
+        expect_deleted(&mut lib, &[wds[0]]);
+        assert_eq!(lib.wd_from_filename(a.as_bytes()), new);
+        // Another watched file is renamed over it. Its neighbour `b-old` is not.
+        std::fs::rename(b, a).unwrap();
+        lib.replace_filename(b.as_bytes(), a.as_bytes());
+        expect_deleted(&mut lib, &[new]);
+        let now: Vec<i32> = names.iter().map(|n| lib.wd_from_filename(n.as_bytes())).collect();
+        assert_eq!(now, [wds[1], -1, wds[2], wds[3]]);
+        assert_eq!(lib.watches.len(), 3);
+        // Files follow their directory, with or without a trailing slash.
+        lib.replace_filename(dir.as_bytes(), b"/new");
+        lib.replace_filename(b"/new/", b"/newer/");
+        assert_eq!(lib.wd_from_filename(b"/newer/a"), wds[1]);
         lib.cleanup();
         std::fs::remove_dir_all(&dir).unwrap();
     }
