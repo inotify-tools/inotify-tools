@@ -343,6 +343,10 @@ const char* inotifytools_filename_from_watch(struct watch* w);
  *       can be many filenames mapping to a single inode.
  *       Finally, if a file is moved or renamed while being watched, the
  *       filename returned will still be the original name.
+ *
+ * @note Make a copy of the string if you want to keep it.  It is freed when the
+ *       watch is renamed or removed, or by the next read after its IN_IGNORED
+ *       event.
  */
 const char* inotifytools_filename_from_wd(int wd);
 
