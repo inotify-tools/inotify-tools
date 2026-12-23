@@ -346,7 +346,7 @@ const char* inotifytools_filename_from_watch(struct watch* w);
  *
  * @note Make a copy of the string if you want to keep it.  It is freed when the
  *       watch is renamed or removed, or by the next read after its IN_IGNORED
- *       event.
+ *       event.  A filter can hide that event, and the same call then frees it.
  */
 const char* inotifytools_filename_from_wd(int wd);
 

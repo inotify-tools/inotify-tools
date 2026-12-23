@@ -275,6 +275,8 @@ pub struct Inotifytools {
     /// Filename that a rename gave to another watch: the watch that had it, and
     /// where the other one came from.
     displaced: BTreeMap<Vec<u8>, (u64, Vec<u8>)>,
+    /// Watches renamed by the last `replace_filename`.
+    last_moved: BTreeSet<u64>,
 
     /// strftime format for `%T`; like the original, "" still counts as set.
     timefmt: Option<Vec<u8>>,
@@ -333,6 +335,7 @@ impl Inotifytools {
             by_fid: BTreeMap::new(),
             by_filename: BTreeMap::new(),
             displaced: BTreeMap::new(),
+            last_moved: BTreeSet::new(),
             timefmt: None,
             regex: None,
             invert_regexp: false,
@@ -617,11 +620,9 @@ impl Inotifytools {
     /// Forget the watch the kernel dropped with the last `IN_IGNORED`.
     fn drop_ignored_watch(&mut self) {
         if let Some(wd) = self.ignored_wd.take() {
-            for id in self.watches_from_wd(wd) {
-                if self.collect_stats {
-                    // The final statistics still list deleted files.
-                    self.watches.get_mut(&id).unwrap().dropped = true;
-                } else {
+            // The final statistics still list deleted files.
+            if !self.collect_stats {
+                for id in self.watches_from_wd(wd) {
                     self.destroy_watch(id);
                 }
             }
@@ -651,7 +652,7 @@ impl Inotifytools {
             self.by_filename.remove(&old);
         }
         let newname = cstring(newname);
-        if self.fanotify_mode {
+        if self.fanotify_mode || self.watch(id).dropped {
             self.by_filename.entry(newname.to_bytes().to_vec()).or_insert(id);
         } else {
             // The rename replaced any file that had this name.
@@ -802,6 +803,8 @@ impl Inotifytools {
             return;
         }
         let entries: Vec<u64> = self.by_filename.values().copied().collect();
+        let last_moved = mem::take(&mut self.last_moved);
+        let mut exchange = false;
         for id in entries {
             let w = match self.watches.get(&id) {
                 Some(v) => v,
@@ -815,7 +818,14 @@ impl Inotifytools {
                 oldname.ends_with(b"/") || matches!(cur.get(oldname.len()), None | Some(b'/'));
             if cur.starts_with(oldname) && inside && cur != newname {
                 let name = cat!(newname, &cur[oldname.len()..]);
-                self.rename_watch(self.moved_watch(id, &name), &name);
+                let moved = self.moved_watch(id, &name);
+                exchange |= moved != id;
+                // When folders are exchanged, files that came with the first
+                // rename stay.
+                if moved != id || !exchange || !last_moved.contains(&id) {
+                    self.rename_watch(moved, &name);
+                    self.last_moved.insert(moved);
+                }
             }
         }
     }
@@ -1613,7 +1623,11 @@ impl Inotifytools {
                 self.first_byte += EVENT_SIZE as i32 + len;
                 if self.rd_u32(self.ret_off + 4) & IN_IGNORED as u32 != 0 {
                     // Keep the name available while the caller handles the event.
-                    self.ignored_wd = Some(self.rd_u32(self.ret_off) as i32);
+                    let wd = self.rd_u32(self.ret_off) as i32;
+                    for id in self.watches_from_wd(wd) {
+                        self.watches.get_mut(&id).unwrap().dropped = true;
+                    }
+                    self.ignored_wd = Some(wd);
                 }
             }
 
@@ -2877,6 +2891,41 @@ mod tests {
                 assert_eq!(wds(&lib), [before[0], before[1], before[2], -1]);
                 lib.set_filename_by_filename(af.as_bytes(), bf.as_bytes());
             }
+            lib.cleanup();
+            std::fs::remove_dir_all(&dir).unwrap();
+        }
+    }
+
+    #[test]
+    fn deleted_files_do_not_affect_renamed_folders() {
+        for stats in [false, true] {
+            let (mut lib, dir) = new_session("folders");
+            if stats {
+                lib.initialize_stats();
+            }
+            let names = ["a/", "b/", "a/f", "b/f", "b/g", "a/g"].map(|n| format!("{}/{}", dir, n));
+            let [a, b, af, bf, bg, ag] = &names;
+            std::fs::create_dir_all(a).unwrap();
+            std::fs::create_dir_all(b).unwrap();
+            assert!(lib.watch_files(&[a.as_bytes(), b.as_bytes()], IN_DELETE_SELF));
+            let [f, old, g] = [af, bf, bg].map(|n| watch(&mut lib, n));
+            std::fs::remove_file(bf).unwrap();
+            expect_deleted(&mut lib, &[(old, bf)]);
+            // The folders are exchanged when only one of them has `f`.
+            lib.replace_filename(a.as_bytes(), b.as_bytes());
+            lib.replace_filename(b.as_bytes(), a.as_bytes());
+            assert_eq!(lib.filename_from_wd(f), bf.as_bytes());
+            assert_eq!([bf, ag].map(|n| lib.wd_from_filename(n.as_bytes())), [f, g]);
+            // The folder of a deleted file gets a name that has a new `f`.
+            std::fs::remove_file(af).unwrap();
+            for mask in [IN_DELETE_SELF, IN_IGNORED] {
+                assert_eq!(lib.next_event(5).unwrap().mask, mask as u32);
+            }
+            let new = watch(&mut lib, af);
+            lib.replace_filename(b.as_bytes(), a.as_bytes());
+            assert_eq!(lib.wd_from_filename(af.as_bytes()), new);
+            expect_deleted(&mut lib, &[]);
+            assert_eq!(lib.wd_from_filename(af.as_bytes()), new);
             lib.cleanup();
             std::fs::remove_dir_all(&dir).unwrap();
         }
