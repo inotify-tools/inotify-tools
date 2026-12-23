@@ -430,6 +430,7 @@ impl Inotifytools {
         self.by_filename.clear();
         self.extra_ids.clear();
         self.displaced.clear();
+        self.last_moved.clear();
         self.watches.clear();
     }
 
@@ -819,9 +820,9 @@ impl Inotifytools {
             if cur.starts_with(oldname) && inside && cur != newname {
                 let name = cat!(newname, &cur[oldname.len()..]);
                 let moved = self.moved_watch(id, &name);
-                exchange |= moved != id;
                 // When folders are exchanged, files that came with the first
-                // rename stay.
+                // rename stay, unless something else was renamed in between.
+                exchange |= moved != id && last_moved.contains(&id);
                 if moved != id || !exchange || !last_moved.contains(&id) {
                     self.rename_watch(moved, &name);
                     self.last_moved.insert(moved);
@@ -2903,8 +2904,9 @@ mod tests {
             if stats {
                 lib.initialize_stats();
             }
-            let names = ["a/", "b/", "a/f", "b/f", "b/g", "a/g"].map(|n| format!("{}/{}", dir, n));
-            let [a, b, af, bf, bg, ag] = &names;
+            let names = ["a/", "b/", "a/f", "b/f", "b/g", "a/g", "b/h", "a/h"]
+                .map(|n| format!("{}/{}", dir, n));
+            let [a, b, af, bf, bg, ag, bh, ah] = &names;
             std::fs::create_dir_all(a).unwrap();
             std::fs::create_dir_all(b).unwrap();
             assert!(lib.watch_files(&[a.as_bytes(), b.as_bytes()], IN_DELETE_SELF));
@@ -2916,6 +2918,12 @@ mod tests {
             lib.replace_filename(b.as_bytes(), a.as_bytes());
             assert_eq!(lib.filename_from_wd(f), bf.as_bytes());
             assert_eq!([bf, ag].map(|n| lib.wd_from_filename(n.as_bytes())), [f, g]);
+            // A file is renamed between the two halves of an exchange.
+            lib.replace_filename(a.as_bytes(), b.as_bytes());
+            lib.replace_filename(bf.as_bytes(), bh.as_bytes());
+            lib.replace_filename(b.as_bytes(), a.as_bytes());
+            assert_eq!(lib.filename_from_wd(f), ah.as_bytes());
+            lib.set_filename_by_wd(f, bf.as_bytes());
             // The folder of a deleted file gets a name that has a new `f`.
             std::fs::remove_file(af).unwrap();
             for mask in [IN_DELETE_SELF, IN_IGNORED] {
