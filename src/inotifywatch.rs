@@ -155,6 +155,7 @@ fn real_main() -> i32 {
     ) {
         return EXIT_FAILURE;
     }
+    let mut moves = MoveTracker::new(list, recursive);
     let num_watches = lib.get_num_watches() as u32;
 
     if o.verbose != 0 {
@@ -185,8 +186,6 @@ fn real_main() -> i32 {
 
     lib.initialize_stats();
     // Now wait till we get event
-    let mut moves = MoveTracker::default();
-
     loop {
         check_print_now(&mut lib, &o);
         let event = lib.next_event(BLOCKING_TIMEOUT);

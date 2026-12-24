@@ -222,10 +222,10 @@ pub unsafe extern "C" fn inotifytools_watch_recursively_with_exclude(
 ) -> c_int {
     let l = lib();
     if path.is_null() {
-        l.watch_recursively_with_exclude(b"", events, &[]);
+        l.watch_recursively_with_exclude(b"", events, &Default::default());
         return 0;
     }
-    let excl = str_list(exclude_list);
+    let excl = str_list(exclude_list).into_iter().collect();
     l.watch_recursively_with_exclude(bytes(path), events, &excl) as c_int
 }
 

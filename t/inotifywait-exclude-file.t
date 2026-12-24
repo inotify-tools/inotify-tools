@@ -39,6 +39,12 @@ check_watched_dirs() {
     fi
 }
 
+# Events are handled in order, so once this one is reported, the watches for
+# all earlier directories are settled.
+touch_and_wait() {
+    touch "$1" && wait_for_line "$1" actual
+}
+
 test_expect_success 'relative @<dir> is not watched recursively' '
     mkdir -p tree/keep tree/skip &&
     start_watch tree @tree/skip &&
@@ -68,6 +74,73 @@ test_expect_success 'an explicitly included directory is watched despite @<dir>'
     touch explicit/skip/seen &&
     finish_watch 0 &&
     printf "explicit/skip/ CREATE seen\n" >expect &&
+    test_cmp expect actual
+'
+
+test_expect_success 'recreated @<dir> stays unwatched' '
+    mkdir -p again/skip &&
+    start_watch --monitor --format %w%f again @again/skip &&
+    rmdir again/skip &&
+    mkdir again/skip &&
+    touch_and_wait again/created &&
+    check_watched_dirs 1 &&
+    touch again/skip/hidden &&
+    touch_and_wait again/last &&
+    printf "again/%s\n" skip created last >expect &&
+    test_cmp expect actual
+'
+
+test_expect_success 'moved-in @<dir> is not watched, also below a new parent' '
+    mkdir -p moved incoming/skip incoming/sub/skip &&
+    start_watch --monitor --format %w%f moved @moved/skip/ @moved/sub/skip &&
+    mv incoming/skip incoming/sub moved/ &&
+    touch_and_wait moved/created &&
+    check_watched_dirs 2 &&
+    touch moved/skip/hidden moved/sub/skip/hidden &&
+    touch_and_wait moved/sub/last &&
+    printf "moved/%s\n" created sub/last >expect &&
+    test_cmp expect actual
+'
+
+test_expect_success 'explicitly included paths are watched again despite @<dir>' '
+    mkdir -p both/skip both/parent/keep incoming/parent/keep &&
+    start_watch --monitor --format %w%f both @both/skip both/skip \
+        @both/parent ./both/parent/keep &&
+    rm -r both/skip both/parent &&
+    mkdir both/skip &&
+    mv incoming/parent both/ &&
+    touch_and_wait both/created &&
+    touch_and_wait both/skip/last &&
+    touch_and_wait both/parent/keep/last
+'
+
+test_expect_success 'listed paths match @<dir> through absolute names, .. and symlinks' '
+    mkdir -p mixed/other mixed/abs/keep mixed/dot/keep mixed/link/keep mixed/in \
+        new/abs/keep new/dot/keep new/link/keep new/in/keep real/skip &&
+    ln -s mixed alias && ln -s real root && ln -s ../other mixed/in/keep &&
+    start_watch --monitor --format %w%f mixed @mixed/abs "$PWD/mixed/abs/keep" \
+        @mixed/dot mixed/other/../dot/keep @mixed/link alias/link/keep \
+        @mixed/in mixed/in/keep root @root/skip real/skip &&
+    rm -r mixed/abs mixed/dot mixed/link mixed/in real/skip &&
+    mv new/* mixed/ &&
+    mkdir real/skip &&
+    touch_and_wait mixed/created &&
+    touch_and_wait mixed/abs/keep/last &&
+    touch_and_wait mixed/dot/keep/last &&
+    touch_and_wait mixed/link/keep/last &&
+    touch_and_wait mixed/in/keep/last &&
+    touch_and_wait root/skip/last
+'
+
+test_expect_success '@<dir> stays unwatched if a listed path only passes through it' '
+    mkdir -p past/skip past/other &&
+    start_watch --monitor --format %w%f past @past/skip past/skip/../other &&
+    rmdir past/skip &&
+    mkdir past/skip &&
+    touch_and_wait past/created &&
+    touch past/skip/hidden &&
+    touch_and_wait past/last &&
+    printf "past/%s\n" skip created last >expect &&
     test_cmp expect actual
 '
 
