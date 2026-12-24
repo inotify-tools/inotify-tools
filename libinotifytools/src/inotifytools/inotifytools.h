@@ -266,6 +266,9 @@ void inotifytools_set_filename_by_filename( char const * oldname,
  * inotifytools_initialize() must be called before this function can
  * be used.
  *
+ * Only whole path components match, unless @a oldname ends with "/".
+ * For example, "/dir/proj" does not match "/dir/proj-old".
+ *
  * @param oldname Current filename prefix.
  *
  * @param newname New filename prefix.
@@ -289,6 +292,7 @@ struct inotify_event;
  * prefix length.
  *
  * The caller should NOT free() the returned string.
+ * Copy it to keep it, see inotifytools_filename_from_wd().
  */
 const char* inotifytools_dirname_from_event(struct inotify_event* event,
 					    size_t* dirnamelen);
@@ -300,6 +304,7 @@ const char* inotifytools_dirname_from_event(struct inotify_event* event,
  * from event->name and the watched filename for event->wd.
  *
  * The caller should NOT free() the returned strings.
+ * Copy them to keep them, see inotifytools_filename_from_wd().
  */
 const char* inotifytools_filename_from_event(struct inotify_event* event,
 					     char const** eventname,
@@ -321,6 +326,9 @@ struct watch;
  *
  * If not stored in watch, resolve filename from fid + name and return
  * static filename string.
+ *
+ * The caller should NOT free() the returned string.
+ * Copy it to keep it, see inotifytools_filename_from_wd().
  */
 const char* inotifytools_filename_from_watch(struct watch* w);
 
@@ -343,6 +351,10 @@ const char* inotifytools_filename_from_watch(struct watch* w);
  *       can be many filenames mapping to a single inode.
  *       Finally, if a file is moved or renamed while being watched, the
  *       filename returned will still be the original name.
+ *
+ * @note Make a copy of the string if you want to keep it.  It is freed when the
+ *       watch is renamed or removed, or by the next read after its IN_IGNORED
+ *       event.  A filter can hide that event, and the same call then frees it.
  */
 const char* inotifytools_filename_from_wd(int wd);
 
