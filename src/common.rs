@@ -2,8 +2,10 @@
 
 #![allow(dead_code)]
 
-use std::ffi::{CStr, CString};
+use std::collections::{HashMap, HashSet};
+use std::ffi::{CStr, CString, OsStr};
 use std::os::unix::ffi::OsStrExt;
+use std::path::{Component, Path, PathBuf};
 
 use inotifytools::cio::{errno, set_errno, strerror};
 use inotifytools::consts::*;
@@ -46,13 +48,13 @@ pub fn print_event_descriptions() {
     );
 }
 
-pub use inotifytools::isdir;
+pub use inotifytools::{is_excluded, isdir};
 
 /// Files to watch and files to exclude (given as `@file`).
 #[derive(Debug, Default)]
 pub struct FileList {
     pub watch_files: Vec<Vec<u8>>,
-    pub exclude_files: Vec<Vec<u8>>,
+    pub exclude_files: HashSet<Vec<u8>>,
 }
 
 impl FileList {
@@ -61,7 +63,7 @@ impl FileList {
             return;
         }
         if name[0] == b'@' {
-            self.exclude_files.push(name[1..].to_vec());
+            self.exclude_files.insert(name[1..].to_vec());
         } else {
             self.watch_files.push(name.to_vec());
         }
@@ -118,7 +120,7 @@ pub fn construct_path_list(args: &[Vec<u8>], fromfile: Option<&[u8]>) -> Option<
                 continue;
             }
             if let Some(b'@') = name.first() {
-                list.exclude_files.push(name[1..].to_vec());
+                list.exclude_files.insert(name[1..].to_vec());
                 continue;
             }
             list.watch_files.push(name);
@@ -477,13 +479,65 @@ pub fn watch_list(
     true
 }
 
+/// Where `path` leads from `dir`, adding the symlinks on the way to `links`.
+/// `at` is `dir` as it was spelled, to look up the same names as opening the
+/// path did. Without it nothing is looked up, only known `links` are followed.
+fn resolve(
+    links: &mut HashMap<PathBuf, PathBuf>,
+    mut dir: PathBuf,
+    mut at: Option<PathBuf>,
+    path: &[u8],
+) -> PathBuf {
+    for part in Path::new(OsStr::from_bytes(path)).components() {
+        let parent = at.clone();
+        at = at.map(|at| at.join(part));
+        if part == Component::ParentDir {
+            dir.pop();
+            continue;
+        }
+        let name = dir.join(part);
+        if !links.contains_key(&name) {
+            if let Some(target) = at.as_ref().and_then(|at| at.read_link().ok()) {
+                // Set first, so that a loop ends.
+                links.insert(name.clone(), name.clone());
+                let real = resolve(links, dir, parent, target.as_os_str().as_bytes());
+                links.insert(name.clone(), real);
+            }
+        }
+        dir = links.get(&name).cloned().unwrap_or(name);
+    }
+    dir
+}
+
 /// Follows directory creation and moves to keep recursive watches current.
-#[derive(Default)]
 pub struct MoveTracker {
     moved_from: Option<Vec<u8>>,
+    /// Directories not to watch when they appear.
+    exclude_dirs: HashSet<Vec<u8>>,
 }
 
 impl MoveTracker {
+    pub fn new(list: FileList, recursive: bool) -> MoveTracker {
+        let mut exclude_dirs = list.exclude_files;
+        if recursive && !exclude_dirs.is_empty() {
+            // /proc still has the old path if the directory was deleted.
+            let cwd = std::env::current_dir().or_else(|_| std::fs::read_link("/proc/self/cwd"));
+            let cwd = cwd.unwrap_or_default();
+            let mut links = HashMap::new();
+            // Listed paths, the symlinks they use, and everything above those:
+            // skipping one of them would lose a listed path that comes back.
+            let mut keep = HashSet::new();
+            for file in &list.watch_files {
+                let real = resolve(&mut links, cwd.clone(), Some(PathBuf::new()), file);
+                keep.extend(real.ancestors().map(PathBuf::from));
+            }
+            keep.extend(links.keys().flat_map(|link| link.ancestors()).map(PathBuf::from));
+            // No lookup for exclusions, as that could hang or trigger a mount.
+            exclude_dirs.retain(|dir| !keep.contains(&resolve(&mut links, cwd.clone(), None, dir)));
+        }
+        MoveTracker { moved_from: None, exclude_dirs }
+    }
+
     /// Handle an event.  With `announce`, new directories are reported
     /// through `out`, which also receives errors.
     pub fn handle(
@@ -515,10 +569,13 @@ impl MoveTracker {
                 Some(f) if !f.is_empty() && isdir(&f) => f,
                 _ => return,
             };
+            if is_excluded(&new_file, &self.exclude_dirs) {
+                return;
+            }
             if announce {
                 out(cat!("Watching new directory ", new_file, "\n"));
             }
-            if !lib.watch_recursively(&new_file, events) {
+            if !lib.watch_recursively_with_exclude(&new_file, events, &self.exclude_dirs) {
                 let e = strerror(lib.error());
                 out(cat!("Couldn't watch new directory ", new_file, ": ", e, "\n"));
             }
@@ -564,6 +621,6 @@ mod tests {
         let args = vec![b"a".to_vec(), b"@b".to_vec(), b"@".to_vec(), b"".to_vec(), b"c".to_vec()];
         let l = construct_path_list(&args, None).unwrap();
         assert_eq!(l.watch_files, vec![b"a".to_vec(), b"c".to_vec()]);
-        assert_eq!(l.exclude_files, vec![b"b".to_vec()]);
+        assert!(l.exclude_files.iter().eq([b"b"]));
     }
 }

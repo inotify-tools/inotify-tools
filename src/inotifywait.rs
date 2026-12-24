@@ -320,6 +320,8 @@ fn real_main() -> i32 {
         return EXIT_FAILURE;
     }
 
+    let mut moves = MoveTracker::new(list, o.monitor && recursive);
+
     if o.quiet == 0 {
         output_error(sysl, cat!("Watches established.\n"));
     }
@@ -330,8 +332,6 @@ fn real_main() -> i32 {
     }
 
     // Now wait till we get event
-    let mut moves = MoveTracker::default();
-
     let last_event = loop {
         let event = match lib.next_event(o.timeout) {
             Some(v) => v,

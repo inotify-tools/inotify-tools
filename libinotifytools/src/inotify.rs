@@ -3,7 +3,7 @@
 //! pointers stay valid exactly as long as they did in C.
 
 use std::collections::btree_map::Entry;
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::ffi::{CStr, CString};
 use std::mem;
 use std::ptr;
@@ -1348,7 +1348,7 @@ impl Inotifytools {
 
     /// Set up recursive watches on an entire directory tree.
     pub fn watch_recursively(&mut self, path: &[u8], events: i32) -> bool {
-        self.watch_recursively_with_exclude(path, events, &[])
+        self.watch_recursively_with_exclude(path, events, &HashSet::new())
     }
 
     /// Set up recursive watches on a directory tree, excluding some
@@ -1357,7 +1357,7 @@ impl Inotifytools {
         &mut self,
         path: &[u8],
         events: i32,
-        exclude_list: &[Vec<u8>],
+        exclude_list: &HashSet<Vec<u8>>,
     ) -> bool {
         self.assert_init();
 
@@ -2328,14 +2328,11 @@ fn strftime_now(fmt: &[u8]) -> Option<Vec<u8>> {
     Some(buf)
 }
 
-fn is_excluded(next_file: &[u8], exclude_list: &[Vec<u8>]) -> bool {
-    exclude_list.iter().any(|ex| {
-        let mut l = ex.len();
-        if l > 0 && ex[l - 1] == b'/' {
-            l -= 1;
-        }
-        next_file.len() == l + 1 && ex[..l] == next_file[..l]
-    })
+/// Whether the directory `next_file` ("dir/") is in `exclude_list` (with or
+/// without trailing '/').
+pub fn is_excluded(next_file: &[u8], exclude_list: &HashSet<Vec<u8>>) -> bool {
+    let name = next_file.strip_suffix(b"/").unwrap_or(next_file);
+    exclude_list.contains(name) || exclude_list.contains(next_file)
 }
 
 /// Device and inode of the file at `path` (not following symlinks, a rename
