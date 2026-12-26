@@ -144,4 +144,28 @@ test_expect_success '@<dir> stays unwatched if a listed path only passes through
     test_cmp expect actual
 '
 
+test_expect_success '@<dir> exclusions are read from --fromfile' '
+    mkdir -p listed/keep listed/skip &&
+    printf "listed\n@listed/skip\n" >watch-list &&
+    start_watch --fromfile watch-list &&
+    check_watched_dirs 2 &&
+    touch listed/skip/hidden &&
+    touch listed/keep/seen &&
+    finish_watch 0 &&
+    printf "listed/keep/ CREATE seen\n" >expect &&
+    test_cmp expect actual
+'
+
+test_expect_success '--fromfile @<dir> with a trailing slash combines with command-line paths' '
+    mkdir -p combined/keep combined/skip &&
+    printf "@combined/skip/\n" >excludes &&
+    start_watch --fromfile excludes combined &&
+    check_watched_dirs 2 &&
+    touch combined/skip/hidden &&
+    touch combined/keep/seen &&
+    finish_watch 0 &&
+    printf "combined/keep/ CREATE seen\n" >expect &&
+    test_cmp expect actual
+'
+
 test_done
