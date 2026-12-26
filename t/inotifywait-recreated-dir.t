@@ -6,18 +6,9 @@ test_description='watches are restored when a watched subdirectory is recreated'
 . ./sharness.sh
 
 start_watch() {
-    rm -f actual error || return 1
-    ../../src/inotifywait --inotify --monitor --recursive --event create,delete \
-        --format "%e %w%f" tree >actual 2>error &
-    watcher=$!
-    test_when_finished '
-        if test -n "$watcher"; then
-            kill "$watcher" 2>/dev/null
-            wait "$watcher" 2>/dev/null
-        fi
-        :
-    ' || return 1
-    wait_for_line 'Watches established.' error
+    start_watcher inotifywait 'Watches established.' \
+        --inotify --monitor --recursive --event create,delete \
+        --format "%e %w%f" tree
 }
 
 test_expect_success 'inotifywait --monitor restores the watch on a recreated subdirectory' '
