@@ -215,7 +215,7 @@ fn real_main() -> i32 {
             return EXIT_FAILURE;
         }
     };
-    let list = match construct_path_list(&args, o.fromfile.as_deref()) {
+    let mut list = match construct_path_list(&args, o.fromfile.as_deref()) {
         Some(v) => v,
         None => {
             return EXIT_FAILURE;
@@ -241,6 +241,9 @@ fn real_main() -> i32 {
             return EXIT_FAILURE;
         }
         return exists::wait(&o, &list.watch_files[0], wanted);
+    }
+    if o.fanotify && o.recursive != 0 {
+        list.exclude_full_paths();
     }
 
     let scope = o.scope.unwrap_or_default();
