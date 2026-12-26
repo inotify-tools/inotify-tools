@@ -9,18 +9,8 @@ test_description='@<file> excludes a directory from recursive watches'
 fanotify_supported && test_set_prereq FANOTIFY
 
 start_watch() {
-    rm -f actual error || return 1
-    ../../src/inotifywait --inotify --timeout 2 --event CREATE --recursive \
-        "$@" >actual 2>error &
-    watcher=$!
-    test_when_finished '
-        if test -n "$watcher"; then
-            kill "$watcher" 2>/dev/null
-            wait "$watcher" 2>/dev/null
-        fi
-        :
-    ' || return 1
-    wait_for_line 'Watches established.' error
+    start_watcher inotifywait 'Watches established.' \
+        --inotify --timeout 2 --event CREATE --recursive "$@"
 }
 
 # /proc/<pid>/fdinfo lists inotify watches on Linux; FreeBSD and other
@@ -172,6 +162,30 @@ test_expect_success FANOTIFY 'relative @<dir> matches a full listed path with fa
     touch_and_wait "$PWD/full/moved" &&
     touch_and_wait "$PWD/full/keep/seen" &&
     ! grep "/hidden$" actual
+'
+
+test_expect_success '@<dir> exclusions are read from --fromfile' '
+    mkdir -p listed/keep listed/skip &&
+    printf "listed\n@listed/skip\n" >watch-list &&
+    start_watch --fromfile watch-list &&
+    check_watched_dirs 2 &&
+    touch listed/skip/hidden &&
+    touch listed/keep/seen &&
+    finish_watch 0 &&
+    printf "listed/keep/ CREATE seen\n" >expect &&
+    test_cmp expect actual
+'
+
+test_expect_success '--fromfile @<dir> with a trailing slash combines with command-line paths' '
+    mkdir -p combined/keep combined/skip &&
+    printf "@combined/skip/\n" >excludes &&
+    start_watch --fromfile excludes combined &&
+    check_watched_dirs 2 &&
+    touch combined/skip/hidden &&
+    touch combined/keep/seen &&
+    finish_watch 0 &&
+    printf "combined/keep/ CREATE seen\n" >expect &&
+    test_cmp expect actual
 '
 
 test_done
