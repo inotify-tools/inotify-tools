@@ -3,7 +3,10 @@
 test_description='@<file> excludes a directory from recursive watches'
 
 . ./watch-common.sh
+. ./fanotify-common.sh
 . ./sharness.sh
+
+fanotify_supported && test_set_prereq FANOTIFY
 
 start_watch() {
     rm -f actual error || return 1
@@ -142,6 +145,33 @@ test_expect_success '@<dir> stays unwatched if a listed path only passes through
     touch_and_wait past/last &&
     printf "past/%s\n" skip created last >expect &&
     test_cmp expect actual
+'
+
+test_expect_success FANOTIFY 'recreated relative @<dir> stays unwatched with fanotify' '
+    mkdir -p fan/skip fan/dot &&
+    start_watch --fanotify --monitor --format %w%f fan @fan/skip @./fan/dot &&
+    rmdir fan/skip fan/dot &&
+    mkdir fan/skip fan/dot &&
+    touch_and_wait "$PWD/fan/created" &&
+    touch fan/skip/hidden fan/dot/hidden &&
+    touch_and_wait "$PWD/fan/last" &&
+    ! grep "/hidden$" actual
+'
+
+test_expect_success FANOTIFY 'relative @<dir> matches a full listed path with fanotify' '
+    mkdir -p full/skip full/out/in &&
+    start_watch --fanotify --monitor --format %w%f \
+        "$PWD/full" "$PWD/full/out/in" @full/skip @./full/out/ &&
+    touch full/skip/hidden full/out/hidden &&
+    touch_and_wait "$PWD/full/out/in/seen" &&
+    rm -r full/skip &&
+    mkdir full/skip &&
+    touch_and_wait "$PWD/full/created" &&
+    touch full/skip/hidden &&
+    mv full/skip full/keep &&
+    touch_and_wait "$PWD/full/moved" &&
+    touch_and_wait "$PWD/full/keep/seen" &&
+    ! grep "/hidden$" actual
 '
 
 test_done
