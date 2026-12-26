@@ -4,7 +4,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::ffi::{CStr, CString, OsStr};
-use std::os::unix::ffi::OsStrExt;
+use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::path::{Component, Path, PathBuf};
 
 use inotifytools::cio::{errno, set_errno, strerror};
@@ -68,6 +68,27 @@ impl FileList {
             self.watch_files.push(name.to_vec());
         }
     }
+
+    /// fanotify reports new directories by their full path, so add the full path of
+    /// each relative exclusion, too.
+    pub fn exclude_full_paths(&mut self) {
+        let dirs = self.exclude_files.iter().map(|dir| PathBuf::from(OsStr::from_bytes(dir)));
+        let dirs: Vec<_> = dirs.filter(|dir| dir.is_relative()).collect();
+        let cwd = current_dir();
+        for dir in dirs {
+            let mut full = cwd.clone();
+            for part in dir.components() {
+                // Below other directories, it can come after a symlink.
+                if part == Component::ParentDir && cwd.starts_with(&full) {
+                    full.pop();
+                } else {
+                    full.push(part);
+                }
+            }
+            let full: PathBuf = full.components().collect();
+            self.exclude_files.insert(full.into_os_string().into_vec());
+        }
+    }
 }
 
 /// Read one line like `fgets(buf, MAXLEN, f)`: at most MAXLEN-1 bytes,
@@ -116,7 +137,7 @@ pub fn construct_path_list(args: &[Vec<u8>], fromfile: Option<&[u8]>) -> Option<
             if name[str_len - 1] == b'\n' {
                 name.truncate(str_len - 1);
             }
-            if str_len == 1 && name.first() == Some(&b'@') {
+            if name == b"@" {
                 continue;
             }
             if let Some(b'@') = name.first() {
@@ -479,6 +500,12 @@ pub fn watch_list(
     true
 }
 
+fn current_dir() -> PathBuf {
+    // /proc still has the old path if the directory was deleted.
+    let cwd = std::env::current_dir().or_else(|_| std::fs::read_link("/proc/self/cwd"));
+    cwd.unwrap_or_default()
+}
+
 /// Where `path` leads from `dir`, adding the symlinks on the way to `links`.
 /// `at` is `dir` as it was spelled, to look up the same names as opening the
 /// path did. Without it nothing is looked up, only known `links` are followed.
@@ -520,9 +547,7 @@ impl MoveTracker {
     pub fn new(list: FileList, recursive: bool) -> MoveTracker {
         let mut exclude_dirs = list.exclude_files;
         if recursive && !exclude_dirs.is_empty() {
-            // /proc still has the old path if the directory was deleted.
-            let cwd = std::env::current_dir().or_else(|_| std::fs::read_link("/proc/self/cwd"));
-            let cwd = cwd.unwrap_or_default();
+            let cwd = current_dir();
             let mut links = HashMap::new();
             // Listed paths, the symlinks they use, and everything above those:
             // skipping one of them would lose a listed path that comes back.

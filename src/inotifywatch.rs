@@ -114,7 +114,7 @@ fn real_main() -> i32 {
     }
     o.events = events;
 
-    let list = match construct_path_list(&args, o.fromfile.as_deref()) {
+    let mut list = match construct_path_list(&args, o.fromfile.as_deref()) {
         Some(v) => v,
         None => {
             return EXIT_FAILURE;
@@ -124,6 +124,9 @@ fn real_main() -> i32 {
     if list.watch_files.is_empty() {
         ceprint!("No files specified to watch!\n");
         return EXIT_FAILURE;
+    }
+    if o.fanotify && o.recursive != 0 {
+        list.exclude_full_paths();
     }
 
     ceprint!("Establishing watches...\n");
