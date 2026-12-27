@@ -3,7 +3,10 @@
 test_description='@<file> excludes a directory from recursive inotifywatch runs'
 
 . ./watch-common.sh
+. ./fanotify-common.sh
 . ./sharness.sh
+
+fanotify_supported && test_set_prereq FANOTIFY
 
 start_watch() {
     start_watcher inotifywatch \
@@ -40,6 +43,26 @@ test_expect_success 'inotifywatch reads @<dir> exclusions from --fromfile' '
     finish_watch 0 &&
     grep "listed/keep/" actual &&
     ! grep "listed/skip/" actual
+'
+
+# --zero also lists the watched directories without events, as "<dir>/".
+test_expect_success FANOTIFY 'inotifywatch does not watch a recreated relative @<dir> with fanotify' '
+    mkdir -p fan/skip &&
+    start_watch --fanotify --zero fan @fan/skip &&
+    rmdir fan/skip &&
+    mkdir fan/skip fan/new &&
+    finish_watch 0 &&
+    grep "/fan/new/$" actual &&
+    ! grep "/fan/skip/$" actual
+'
+
+test_expect_success FANOTIFY 'inotifywatch matches relative @<dir> to a full listed path with fanotify' '
+    mkdir -p full/keep full/skip &&
+    start_watch --fanotify "$PWD/full" @full/skip &&
+    touch full/skip/hidden full/keep/seen &&
+    finish_watch 0 &&
+    grep "/full/keep/seen$" actual &&
+    ! grep "/full/skip/hidden$" actual
 '
 
 test_done
