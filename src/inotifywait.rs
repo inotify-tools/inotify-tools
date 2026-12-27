@@ -292,6 +292,9 @@ fn real_main() -> i32 {
     if !prepare_output(&o) {
         return EXIT_FAILURE;
     }
+    if o.daemon {
+        lib.update_self_pid();
+    }
     let sysl = o.syslog;
     if o.quiet == 0 {
         if scope != WatchScope::Inode {
@@ -360,15 +363,10 @@ fn real_main() -> i32 {
         }
 
         // TODO: replace filename of renamed filesystem watch entries
-        if scope != WatchScope::Inode {
-            if !o.monitor {
-                break event;
-            }
-            continue;
+        if scope == WatchScope::Inode {
+            let recursive = o.monitor && o.recursive != 0;
+            moves.handle(&mut lib, &event, recursive, events, o.quiet == 0, &mut out);
         }
-
-        let recursive = o.monitor && o.recursive != 0;
-        moves.handle(&mut lib, &event, recursive, events, o.quiet == 0, &mut out);
 
         cio::flush_all();
 

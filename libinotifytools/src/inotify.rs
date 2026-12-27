@@ -403,6 +403,12 @@ impl Inotifytools {
         true
     }
 
+    /// Ignore fanotify events from the current process. Call this after a fork,
+    /// since [`Inotifytools::init`] keeps the pid of the process it runs in.
+    pub fn update_self_pid(&mut self) {
+        self.self_pid = unsafe { libc::getpid() };
+    }
+
     /// Same as `init(false, WatchScope::Inode, 0)`.
     pub fn initialize(&mut self) -> bool {
         self.init(false, WatchScope::Inode, 0)

@@ -7,6 +7,7 @@ with various filesystem types
 '
 
 . ./fanotify-common.sh
+. ./watch-common.sh
 . ./sharness.sh
 
 logfile="log"
@@ -139,6 +140,40 @@ if is_root && mount_tmpfs_for_fanotify tmpfs_root 10M; then
     test_expect_success 'filesystem watch works with tmpfs' '
         test_when_finished "cleanup_mounts tmpfs_root" &&
         run_and_check_log tmpfs_root
+    '
+
+    for scope in --filesystem --mount; do
+        test_expect_success "inotifywait $scope prints events right away" '
+            test_when_finished "cleanup_mounts tmpfs_root" &&
+            mount_tmpfs tmpfs_root &&
+            start_watcher inotifywait "Watches established." \
+                $scope --monitor --event CLOSE_WRITE --format %f tmpfs_root &&
+            touch tmpfs_root/first &&
+            wait_for_line first actual &&
+            touch tmpfs_root/second &&
+            wait_for_line second actual
+        '
+    done
+
+    test_expect_success 'filesystem watch with --daemon ignores its own log' '
+        test_when_finished "cleanup_mounts tmpfs_root" &&
+        # A small one, so that a loop fills it soon and stops
+        mount_tmpfs tmpfs_root 100K &&
+        touch tmpfs_root/$logfile &&
+        ../../src/inotifywait \
+            --filesystem \
+            --daemon \
+            --quiet \
+            --outfile tmpfs_root/$logfile \
+            --event MODIFY \
+            --format %f \
+            --timeout 3 \
+            "$(realpath tmpfs_root)" &&
+        sleep 1 &&
+        echo data >tmpfs_root/test &&
+        sleep 1 &&
+        echo test >expect &&
+        test_cmp expect tmpfs_root/$logfile
     '
 fi
 
