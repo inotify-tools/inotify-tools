@@ -303,6 +303,16 @@ const LONG_OPTS: &[LongOpt] = &[
 ];
 
 fn sort_key(optarg: &[u8]) -> Option<i32> {
+    // These stand for two events each, and there is no column for the pair.
+    if optarg.eq_ignore_ascii_case(b"move") {
+        ceprint!("Cannot sort by `move' event; please use `moved_from' or `moved_to'.\n");
+        return None;
+    }
+    if optarg.eq_ignore_ascii_case(b"close") {
+        ceprint!("Cannot sort by `close' event; please use `close_write' or `close_nowrite'.\n");
+        return None;
+    }
+
     let event = inotifytools::str_to_event(Some(optarg));
     if event == -1 {
         ceprint!("'", optarg, "' is not a valid key for sorting!\n");
@@ -360,16 +370,6 @@ fn parse_opts(g: &mut GetOpt, o: &mut Opts) -> Option<Vec<Vec<u8>>> {
 
                 if optarg.eq_ignore_ascii_case(b"total") {
                     o.sort = 0;
-                } else if optarg.eq_ignore_ascii_case(b"move") {
-                    ceprint!(
-                        "Cannot sort by `move' event; please use `moved_from' or `moved_to'.\n"
-                    );
-                    return None;
-                } else if optarg.eq_ignore_ascii_case(b"close") {
-                    ceprint!(
-                        "Cannot sort by `close' event; please use `close_write' or `close_nowrite'.\n"
-                    );
-                    return None;
                 } else {
                     o.sort = sort_key(&optarg)?;
                 }
