@@ -1703,6 +1703,7 @@ impl Inotifytools {
         let event_len = self.rd_u32(meta);
 
         self.first_byte = self.first_byte.wrapping_add(event_len as i32);
+        *event_pid = self.rd_u32(meta + 20) as pid_t;
 
         let mut fid_off: Option<usize> = None;
         let mut name_off: Option<usize> = None;
@@ -1806,8 +1807,9 @@ impl Inotifytools {
                 }
             }
 
-            // An empty path is a skipped event, so it stays quiet.
-            if self.verbosity != 0 && !empty_path {
+            // An empty path is a skipped event, so it stays quiet. Our own events
+            // are skipped too, but later events can need the path stored above.
+            if self.verbosity != 0 && !empty_path && *event_pid != self.self_pid {
                 let b = self.buf();
                 let mut idb = [0u8; mem::size_of::<libc::c_ulong>()];
                 for (i, x) in idb.iter_mut().enumerate() {
@@ -1843,7 +1845,6 @@ impl Inotifytools {
                     if src + i < MAX_EVENTS * EVENT_SIZE { b[src + i] } else { 0 };
             }
         }
-        *event_pid = self.rd_u32(meta + 20) as pid_t;
         true
     }
 
