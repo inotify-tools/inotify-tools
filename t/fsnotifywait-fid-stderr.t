@@ -1,6 +1,6 @@
 #!/bin/sh
 
-test_description='fsnotifywait prints [fid=...] lines to stderr, not between the events'
+test_description='fanotify debug lines go to stderr, not between the events or statistics'
 
 . ./fanotify-common.sh
 . ./watch-common.sh
@@ -20,6 +20,18 @@ test_expect_success 'stdout only has the events' '
     echo file >expect &&
     test_cmp expect actual &&
     grep "^\[fid=.*name=.file.\]" error
+'
+
+test_expect_success 'fsnotifywatch -vv prints debug lines to stderr' '
+    mkdir counted &&
+    start_watcher fsnotifywatch \
+        "Finished establishing watches, now collecting statistics." \
+        -vv --timeout 2 --event create counted &&
+    touch counted/file &&
+    finish_watch 0 &&
+    grep "^total" actual &&
+    ! grep "^fanotify_event:" actual &&
+    grep "^fanotify_event: .*name=file\$" error
 '
 
 test_done
