@@ -1,7 +1,8 @@
 #!/bin/sh
 
-test_description='Files deleted while inotifywait --recursive starts up'
+test_description='Files deleted while inotifywait --recursive scans directories'
 
+. ./watch-common.sh
 . ./sharness.sh
 
 # FreeBSD's inotify_add_watch() looks up each name itself and can fail with ENOENT
@@ -21,7 +22,7 @@ fi
 # Waiting for sub/file catches a scan that ends at a missing file listed before sub
 test_expect_success 'inotifywait starts while files come and go (needs a filesystem that reports file types)' '
     mkdir -p tree/sub &&
-    files=$(seq 1000) &&
+    files=$(for i in $(seq 500); do echo $i sub/$i; done) &&
     { (cd tree && until test -e ../stop || ! kill -0 $$; do
         touch $files sub/file; rm $files
     done) & } &&
@@ -29,6 +30,25 @@ test_expect_success 'inotifywait starts while files come and go (needs a filesys
     test_when_finished "touch stop; wait $noise" &&
     for run in $(seq 100); do
         ../../src/inotifywait --quiet --recursive --timeout 30 --include sub/file tree || return 1
+    done
+'
+
+test_expect_success 'a directory is moved in while files come and go in it' '
+    mkdir -p watched busy/sub &&
+    files=$(for i in $(seq 500); do echo $i sub/$i; done) &&
+    { (cd busy && until test -e "$SHARNESS_TRASH_DIRECTORY/stop2" || ! kill -0 $$; do
+        touch $files sub/file; rm $files sub/file
+    done) & } &&
+    noise=$! &&
+    test_when_finished "touch stop2; wait $noise" &&
+    for run in $(seq 20); do
+        start_watcher inotifywait "Watches established." \
+            --monitor --recursive --event CREATE --format "%w%f" watched &&
+        mv busy watched/busy &&
+        wait_for_line watched/busy/sub/file actual &&
+        kill $watcher &&
+        { wait $watcher || :; } &&
+        mv watched/busy busy || return 1
     done
 '
 

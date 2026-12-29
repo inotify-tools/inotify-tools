@@ -600,7 +600,7 @@ impl MoveTracker {
             if announce {
                 out(cat!("Watching new directory ", new_file, "\n"));
             }
-            if !lib.watch_recursively_with_exclude(&new_file, events, &self.exclude_dirs) {
+            if !lib.watch_tree(&new_file, events, &self.exclude_dirs, true) {
                 let e = strerror(lib.error());
                 out(cat!("Couldn't watch new directory ", new_file, ": ", e, "\n"));
             }
