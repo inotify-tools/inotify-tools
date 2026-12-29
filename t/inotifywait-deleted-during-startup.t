@@ -5,12 +5,6 @@ test_description='Files deleted while inotifywait --recursive scans directories'
 . ./watch-common.sh
 . ./sharness.sh
 
-# FreeBSD's inotify_add_watch() looks up each name itself and can fail with ENOENT
-if [ "$(uname)" = "FreeBSD" ]; then
-    skip_all="FreeBSD can fail to watch a directory while files in it disappear"
-    test_done
-fi
-
 # With both files gone, GNU find only prints the second if readdir() gave its type
 mkdir types && touch types/a types/b
 if find --version >/dev/null 2>&1 &&
@@ -24,7 +18,7 @@ test_expect_success 'inotifywait starts while files come and go (needs a filesys
     mkdir -p tree/sub &&
     files=$(for i in $(seq 500); do echo $i sub/$i; done) &&
     { (cd tree && until test -e ../stop || ! kill -0 $$; do
-        touch $files sub/file; rm $files
+        touch $files sub/file; rm $files sub/file
     done) & } &&
     noise=$! &&
     test_when_finished "touch stop; wait $noise" &&

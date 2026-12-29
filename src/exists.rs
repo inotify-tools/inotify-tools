@@ -152,6 +152,8 @@ fn watches(path: &Path, follow: bool) -> io::Result<Vec<Watch>> {
 
 fn install(plan: &[Watch]) -> io::Result<Inotifytools> {
     let mut lib = Inotifytools::new();
+    // wait_for_path() tries again itself, and checks the timeout in between.
+    lib.watch_retries = 0;
     if !lib.initialize() {
         return Err(io::Error::from_raw_os_error(lib.error()));
     }

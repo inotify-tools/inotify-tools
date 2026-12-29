@@ -265,6 +265,9 @@ pub struct Inotifytools {
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     at_handle_fid: c_int,
     self_pid: pid_t,
+    /// How often to repeat `inotify_add_watch()` if it fails with `ENOENT`
+    /// although the directory exists, as it can on FreeBSD.
+    pub watch_retries: u32,
 
     watches: HashMap<u64, Box<Watch>>,
     next_id: u64,
@@ -329,6 +332,8 @@ impl Inotifytools {
             scope: WatchScope::Inode,
             at_handle_fid: 0,
             self_pid: 0,
+            // Limited in case the error has another reason and stays.
+            watch_retries: if cfg!(target_os = "freebsd") { 10_000 } else { 0 },
             watches: HashMap::new(),
             next_id: 1,
             next_fanotify_wd: 0,
@@ -923,7 +928,7 @@ impl Inotifytools {
                     wd = -1;
                 }
             } else {
-                wd = unsafe { sys::inotify_add_watch(self.fd, cpath.as_ptr(), events as u32) };
+                wd = self.add_watch(&cpath, events);
             }
             if wd < 0 {
                 if wd == -1 {
@@ -969,6 +974,25 @@ impl Inotifytools {
         }
 
         true
+    }
+
+    /// `inotify_add_watch()`, which on FreeBSD looks up each name in a
+    /// directory and fails with `ENOENT` if one is deleted in the meantime.
+    fn add_watch(&self, path: &CStr, events: i32) -> c_int {
+        use std::os::unix::ffi::OsStrExt;
+        let dir = std::path::Path::new(std::ffi::OsStr::from_bytes(path.to_bytes()));
+        let mut retries = self.watch_retries;
+        loop {
+            let wd = unsafe { sys::inotify_add_watch(self.fd, path.as_ptr(), events as u32) };
+            if wd != -1 || retries == 0 || errno() != ENOENT {
+                return wd;
+            }
+            if !dir.is_dir() {
+                crate::cio::set_errno(ENOENT);
+                return wd;
+            }
+            retries -= 1;
+        }
     }
 
     /// Encode `path` with `name_to_handle_at`, setting `self.error` on
