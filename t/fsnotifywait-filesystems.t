@@ -155,6 +155,19 @@ if is_root && mount_tmpfs_for_fanotify tmpfs_root 10M; then
         '
     done
 
+    test_expect_success 'filesystem watch does not print its own log' '
+        test_when_finished "cleanup_mounts tmpfs_root" &&
+        mount_tmpfs tmpfs_root &&
+        start_watcher inotifywait "Watches established." \
+            --filesystem --monitor --event MODIFY --format %f \
+            --outfile tmpfs_root/$logfile tmpfs_root &&
+        echo data >tmpfs_root/first &&
+        wait_for_line first tmpfs_root/$logfile &&
+        echo data >tmpfs_root/second &&
+        wait_for_line second tmpfs_root/$logfile &&
+        ! grep "tmpfs_root/$logfile$" tmpfs_root/$logfile
+    '
+
     test_expect_success 'filesystem watch with --daemon ignores its own log' '
         test_when_finished "cleanup_mounts tmpfs_root" &&
         # A small one, so that a loop fills it soon and stops
