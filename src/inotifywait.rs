@@ -3,7 +3,12 @@
 mod common;
 mod exists;
 
-use std::ffi::CString;
+use std::ffi::{CString, OsStr};
+use std::fs::{self, File, Metadata};
+use std::io;
+use std::mem::ManuallyDrop;
+use std::os::unix::{ffi::OsStrExt, fs::MetadataExt, io::FromRawFd};
+use std::path::Path;
 
 use common::*;
 use exists::PathType;
@@ -195,6 +200,57 @@ fn prepare_output(o: &Opts) -> bool {
     true
 }
 
+fn file_id(meta: io::Result<Metadata>) -> Option<(u64, u64)> {
+    meta.ok().map(|m| (m.dev(), m.ino()))
+}
+
+/// Whether `event` is a write to our own output. inotify doesn't tell who
+/// wrote, so this is also true if another program wrote to that file.
+fn is_output_write(lib: &mut Inotifytools, event: &Event) -> bool {
+    // If it also has other bits, it is not from our writes.
+    if event.mask as i32 != IN_MODIFY {
+        return false;
+    }
+    // ManuallyDrop, so that stdout stays open.
+    let out = ManuallyDrop::new(unsafe { File::from_raw_fd(libc::STDOUT_FILENO) });
+    let meta = out.metadata();
+    let only_name = meta.as_ref().map_or(false, |m| m.nlink() == 1);
+    let out = file_id(meta);
+    let watched = lib.file_from_wd(event.wd);
+    if out.is_none() || watched.is_none() {
+        return false;
+    }
+    let path = lib.filename_from_event(event);
+    let name = OsStr::from_bytes(&path.eventname);
+    if name.is_empty() {
+        return watched == out;
+    }
+    let log = if cfg!(target_os = "linux") {
+        // Our writes are reported under the name in this link. Other names of
+        // the log are for other programs.
+        fs::read_link("/proc/self/fd/1").unwrap_or_default()
+    } else {
+        // FreeBSD reports them under each name of the log.
+        Path::new(OsStr::from_bytes(path.dirname())).join(name)
+    };
+    let dir = log.parent().unwrap_or(&log);
+    let leads_to_out = || file_id(fs::symlink_metadata(&log)) == out;
+    // Compare the directory itself, as another one can have its path by now.
+    // Check the file again in case the directory was replaced in between.
+    log.file_name() == Some(name)
+        && leads_to_out()
+        && file_id(dir.metadata()) == watched
+        && leads_to_out()
+        // Linux adds this to the name of a deleted file.
+        && !name.as_bytes().ends_with(b" (deleted)")
+        && lib.is_name_of(
+            libc::STDOUT_FILENO,
+            log.as_os_str().as_bytes(),
+            dir.as_os_str().as_bytes(),
+            only_name,
+        )
+}
+
 fn main() {
     std::process::exit(real_main());
 }
@@ -350,7 +406,11 @@ fn real_main() -> i32 {
             }
         };
 
-        let mask = event.mask as i32;
+        // Each line would cause another one, endlessly. fanotify events tell
+        // who caused them, so the library skips our own. Don't print this one,
+        // but handle it below, as it ends a move that has only one half.
+        let own = o.monitor && !o.fanotify && is_output_write(&mut lib, &event);
+        let mask = if own { 0 } else { event.mask as i32 };
         // New directories bypass the library filter on recursive watches so
         // that we can watch their children, not necessarily report the event.
         let report = !has_include

@@ -188,6 +188,8 @@ pub(crate) struct Watch {
     stats: WatchStats,
     /// To recognize the file after a rename.
     file: Option<(u64, u64)>,
+    /// Device and inode of what the kernel watches, `None` if not sure.
+    target: Option<(u64, u64)>,
     /// The kernel sent `IN_IGNORED`; only the statistics are still used.
     dropped: bool,
 }
@@ -512,6 +514,7 @@ impl Inotifytools {
             file: if fid.is_none() { file_at(filename) } else { None },
             fid,
             filename: cstring(filename),
+            target: None,
             wd,
             dirf,
             dropped: false,
@@ -776,6 +779,13 @@ impl Inotifytools {
         EventPath { filename, dirnamelen, eventname }
     }
 
+    /// Device and inode of the file that an inotify watch is for, also after
+    /// the file was renamed. `None` if its path led to another file while the
+    /// watch was set up.
+    pub fn file_from_wd(&self, wd: i32) -> Option<(u64, u64)> {
+        self.watch(self.watch_from_wd(wd)?).target
+    }
+
     /// Get the directory path of an event on a directory ("dir/name/"), or
     /// `None` for events not on a directory.
     pub fn dirpath_from_event(&mut self, ev: &Event) -> Option<Vec<u8>> {
@@ -902,6 +912,7 @@ impl Inotifytools {
         for &fname in filenames {
             let cpath = cstring(fname);
             let fname = cpath.to_bytes();
+            let target = if self.fanotify_mode { None } else { target_at(fname, events) };
             let wd: c_int;
             if self.fanotify_mode {
                 #[cfg(target_os = "linux")]
@@ -966,6 +977,10 @@ impl Inotifytools {
             }
             let _ = &dirname;
             self.create_watch(wd, fidv, &filename, dirf);
+            if let Some(id) = self.watch_from_wd(wd) {
+                let same = target.is_some() && target == target_at(fname, events);
+                self.watches.get_mut(&id).unwrap().target = target.filter(|_| same);
+            }
         }
 
         true
@@ -1046,6 +1061,28 @@ impl Inotifytools {
     #[cfg(target_os = "linux")]
     fn mount_id_of(&mut self, path: &CStr) -> Option<c_int> {
         self.mount_id_at(libc::AT_FDCWD, path, 0)
+    }
+
+    /// Whether the open file `fd` really has the name `path` in `dir`, which
+    /// leads to the same file. Mounts can show another file or directory there.
+    /// `only_name`: the file has no other hard links.
+    pub fn is_name_of(&mut self, fd: c_int, path: &[u8], dir: &[u8], only_name: bool) -> bool {
+        #[cfg(target_os = "linux")]
+        {
+            let error = self.error;
+            let mount = self.mount_id_of(&cstring(dir));
+            // stdout can come from outside our mount namespace. Then its mount
+            // differs, but a file with one name can't be mistaken.
+            let same = (mount.is_some() && mount == self.mount_id_from_fd(fd))
+                || (only_name && mount == self.mount_id_of(&cstring(path)));
+            self.error = error;
+            same
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = (fd, path, dir, only_name);
+            true
+        }
     }
 
     /// Warn for a filesystem or mount watch whose mount id could not be read.
@@ -2363,6 +2400,16 @@ pub fn is_excluded(next_file: &[u8], exclude_list: &HashSet<Vec<u8>>) -> bool {
 fn file_at(path: &[u8]) -> Option<(u64, u64)> {
     use std::os::unix::{ffi::OsStrExt, fs::MetadataExt};
     let meta = std::fs::symlink_metadata(std::ffi::OsStr::from_bytes(path)).ok()?;
+    Some((meta.dev(), meta.ino()))
+}
+
+/// Device and inode of the file that a watch on `path` is for.
+fn target_at(path: &[u8], events: i32) -> Option<(u64, u64)> {
+    use std::os::unix::{ffi::OsStrExt, fs::MetadataExt};
+    if events & IN_DONT_FOLLOW != 0 {
+        return file_at(path);
+    }
+    let meta = std::fs::metadata(std::ffi::OsStr::from_bytes(path)).ok()?;
     Some((meta.dev(), meta.ino()))
 }
 
