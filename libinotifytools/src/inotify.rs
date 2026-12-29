@@ -1369,8 +1369,8 @@ impl Inotifytools {
     }
 
     /// Like [`Inotifytools::watch_recursively_with_exclude`]. With
-    /// `skip_deleted`, the scan skips a missing entry of `path` if `readdir()`
-    /// said it isn't a directory and `path` still leads to the same directory.
+    /// `skip_deleted`, the scan skips a missing entry if `readdir()` said it
+    /// isn't a directory and the path of its directory still leads there.
     pub fn watch_tree(
         &mut self,
         path: &[u8],
@@ -1420,7 +1420,8 @@ impl Inotifytools {
                 } else if st.st_mode & libc::S_IFMT == libc::S_IFDIR {
                     let next_file = cat!(my_path, name, "/");
                     if !is_excluded(&next_file, exclude_list) {
-                        let status = self.watch_tree(&next_file, events, exclude_list, false);
+                        let status =
+                            self.watch_tree(&next_file, events, exclude_list, skip_deleted);
                         // For some errors, we will continue.
                         if !status
                             && self.error != EACCES
