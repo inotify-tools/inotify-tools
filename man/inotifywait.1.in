@@ -141,6 +141,16 @@ that must be specified by \-\-outfile. Implies \-\-syslog.
 .TP
 .B \-o, \-\-outfile <file>
 Output events to <file> rather than stdout.
+
+.B Note:
+With \-\-monitor or \-\-daemon, keep <file> outside the watched directory,
+filesystem or mount, or \-\-exclude it.  Otherwise each event written to it can
+cause another one, endlessly.  With fanotify, the program ignores its own
+writes, but
+.BR tee (1)
+writing the log or
+.B tail \-f
+reading it can still cause a loop.
 .TP
 .B \-s, \-\-syslog
 Output errors to
