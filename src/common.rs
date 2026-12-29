@@ -464,7 +464,7 @@ pub fn watch_list(
             return true;
         }
         let ok = if recursive {
-            lib.watch_recursively_with_exclude(this_file, events, &list.exclude_files)
+            lib.watch_tree(this_file, events, &list.exclude_files, true)
         } else {
             lib.watch_file(this_file, events)
         };

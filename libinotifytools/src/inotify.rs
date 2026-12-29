@@ -1365,6 +1365,19 @@ impl Inotifytools {
         events: i32,
         exclude_list: &HashSet<Vec<u8>>,
     ) -> bool {
+        self.watch_tree(path, events, exclude_list, false)
+    }
+
+    /// Like [`Inotifytools::watch_recursively_with_exclude`]. With
+    /// `skip_deleted`, the scan skips a missing entry of `path` if `readdir()`
+    /// said it isn't a directory and `path` still leads to the same directory.
+    pub fn watch_tree(
+        &mut self,
+        path: &[u8],
+        events: i32,
+        exclude_list: &HashSet<Vec<u8>>,
+        skip_deleted: bool,
+    ) -> bool {
         self.assert_init();
 
         self.error = 0;
@@ -1389,6 +1402,8 @@ impl Inotifytools {
             if ent.is_null() {
                 break;
             }
+            // Without a known type it could be a directory.
+            let is_file = !matches!(unsafe { (*ent).d_type }, libc::DT_DIR | libc::DT_UNKNOWN);
             let name = unsafe { CStr::from_ptr((*ent).d_name.as_ptr()) }.to_bytes().to_vec();
             if name != b"." && name != b".." {
                 let next_file = cstring(&cat!(my_path, name));
@@ -1396,15 +1411,16 @@ impl Inotifytools {
                 if unsafe { libc::lstat(next_file.as_ptr(), &mut st) } == -1 {
                     let e = errno();
                     self.error = e;
-                    if e != EACCES {
+                    let skip = e == EACCES
+                        || (e == ENOENT && skip_deleted && is_file && is_open_dir(&cpath, dir));
+                    if !skip {
                         unsafe { libc::closedir(dir) };
                         return false;
                     }
                 } else if st.st_mode & libc::S_IFMT == libc::S_IFDIR {
                     let next_file = cat!(my_path, name, "/");
                     if !is_excluded(&next_file, exclude_list) {
-                        let status =
-                            self.watch_recursively_with_exclude(&next_file, events, exclude_list);
+                        let status = self.watch_tree(&next_file, events, exclude_list, false);
                         // For some errors, we will continue.
                         if !status
                             && self.error != EACCES
@@ -2363,6 +2379,17 @@ pub fn isdir(path: &[u8]) -> bool {
         return false;
     }
     st.st_mode & libc::S_IFMT == libc::S_IFDIR
+}
+
+/// Whether `path` still leads to the open directory `dir`.
+// Inlined, its buffers would grow every stack frame of the recursive scan.
+#[inline(never)]
+fn is_open_dir(path: &CStr, dir: *mut libc::DIR) -> bool {
+    let mut st: [libc::stat; 2] = unsafe { mem::zeroed() };
+    let ok = unsafe {
+        libc::stat(path.as_ptr(), &mut st[0]) == 0 && libc::fstat(libc::dirfd(dir), &mut st[1]) == 0
+    };
+    ok && st[1].st_nlink > 0 && st[0].st_dev == st[1].st_dev && st[0].st_ino == st[1].st_ino
 }
 
 /// Convert a single event name (case insensitive, without `IN_`) to its
