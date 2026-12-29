@@ -165,7 +165,8 @@ if is_root && mount_tmpfs_for_fanotify tmpfs_root 10M; then
         wait_for_line first tmpfs_root/$logfile &&
         echo data >tmpfs_root/second &&
         wait_for_line second tmpfs_root/$logfile &&
-        ! grep "tmpfs_root/$logfile$" tmpfs_root/$logfile
+        grep "^\[fid=.*/first$" error &&
+        ! grep "tmpfs_root/$logfile$" tmpfs_root/$logfile error
     '
 
     test_expect_success 'filesystem watch with --daemon ignores its own log' '

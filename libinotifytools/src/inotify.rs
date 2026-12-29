@@ -1833,7 +1833,7 @@ impl Inotifytools {
                 }
                 let id = libc::c_ulong::from_ne_bytes(idb);
                 let rec = &b[fid_off..];
-                cprint!(
+                ceprint!(
                     format!(
                         "[fid={:x}.{:x}.{:x};name='",
                         fid::fsid_val(rec, 0),
