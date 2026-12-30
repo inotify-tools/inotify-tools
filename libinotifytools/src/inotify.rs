@@ -1772,7 +1772,7 @@ impl Inotifytools {
             None => Vec::new(),
         };
         if self.verbosity > 1 {
-            cprint!(
+            ceprint!(
                 "fanotify_event: bytes=",
                 self.bytes,
                 ", first_byte=",
