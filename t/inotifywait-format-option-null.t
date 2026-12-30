@@ -43,7 +43,7 @@ run_and_check_log() {
 	srcfile="${PWD}/test-file-src"
 	dstfile="${PWD}/test-file-dst"
 
-	return $(printf "${srcfile}\0${srcfile}\0${dstfile}\0" | cmp -s "${logfile}")
+	return $(printf "${srcfile}\0${srcfile}\0${dstfile}\0" | cmp -s "${logfile}" -)
 }
 
 test_expect_success 'the output is delimited by NUL' '

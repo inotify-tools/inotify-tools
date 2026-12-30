@@ -138,6 +138,9 @@ cleanup_mounts() {
     for mnt in "$@"; do
         if mountpoint -q "$mnt" 2>/dev/null; then
             umount -l "$mnt" 2>/dev/null || true
+        elif test "$(uname)" = "FreeBSD"; then
+            # No mountpoint and no lazy umount there
+            umount "$(realpath "$mnt")" 2>/dev/null || true
         fi
         rm -rf "$mnt" 2>/dev/null || true
     done

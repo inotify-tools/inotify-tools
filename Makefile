@@ -34,7 +34,7 @@ INSTALL_PROGRAM ?= $(INSTALL) -m 755
 INSTALL_DATA ?= $(INSTALL) -m 644
 LN_S ?= ln -sf
 DOXYGEN ?= doxygen
-SHELL_PATH ?= /bin/bash
+SHELL_PATH ?= bash
 
 # libtool -version-info 4:1:4 of the original library.
 SONAME := libinotifytools.so.0

@@ -9,16 +9,24 @@ for --mount and --filesystem options
 . ./fanotify-common.sh
 . ./sharness.sh
 
+# FreeBSD has no fanotify, so inotifywait stops when it tries to use it
+no_fanotify=
+if test "$(uname)" = "FreeBSD"; then
+    no_fanotify="Couldn.t initialize fanotify"
+else
+    test_set_prereq NOT_FREEBSD
+fi
+
 # Test privilege requirements
 if ! is_root; then
-    test_expect_success 'filesystem watch requires appropriate privileges' '
+    test_expect_success NOT_FREEBSD 'filesystem watch requires appropriate privileges' '
         ../../src/inotifywait --filesystem --timeout 1 / 2>error.log
         status=$?
         test $status -ne 0 &&
         grep -q "Operation not permitted" error.log
     '
 
-    test_expect_success 'mount watch requires appropriate privileges' '
+    test_expect_success NOT_FREEBSD 'mount watch requires appropriate privileges' '
         ../../src/inotifywait --mount --timeout 1 / 2>error.log
         status=$?
         test $status -ne 0 &&
@@ -46,16 +54,20 @@ test_expect_success 'mount option automatically enables fanotify' '
     ../../src/inotifywait \
         --mount \
         --timeout 1 \
-        . 2>error.log || true &&
-    grep -q "Setting up mount watches." error.log
+        . 2>error.log
+    status=$?
+    { test -z "$no_fanotify" || test $status -eq 1; } &&
+    grep -q "${no_fanotify:-Setting up mount watches.}" error.log
 '
 
 test_expect_success 'filesystem option automatically enables fanotify' '
     ../../src/inotifywait \
         --filesystem \
         --timeout 1 \
-        . 2>error.log || true &&
-    grep -q "Setting up filesystem watches." error.log
+        . 2>error.log
+    status=$?
+    { test -z "$no_fanotify" || test $status -eq 1; } &&
+    grep -q "${no_fanotify:-Setting up filesystem watches.}" error.log
 '
 
 # Test incompatible option combinations

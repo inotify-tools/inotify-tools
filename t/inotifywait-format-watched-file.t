@@ -8,7 +8,7 @@ Check printed format of event on a file when watching the file itself
 . ./sharness.sh
 
 logfile="log"
-watchpath="$(realpath test-file)"
+watchpath="$(realpath .)/test-file"
 
 run_() {
     # Setup code, defer an ATTRIB event for after
