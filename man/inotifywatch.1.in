@@ -90,6 +90,9 @@ or
 this line may be omitted if the directory where the event occurred has since been
 deleted.
 
+If this line is printed but the path cannot be found, it ends with "(path could
+not be resolved)" instead.
+
 The identifier consists of the filesystem ID in two parts (the second one can be
 0 on Btrfs), the start of the file handle that the kernel reported, and the
 name.  The numbers are hexadecimal.

@@ -22,6 +22,20 @@ test_expect_success 'stdout only has the events' '
     grep "^\[fid=.*name=.file.\]" error
 '
 
+test_expect_success 'a debug line says when the path could not be resolved' '
+    mkdir gone &&
+    touch gone/file &&
+    start_watcher fsnotifywait "Watches established." \
+        --monitor --event MODIFY --format %f gone/file &&
+    kill -STOP "$watcher" &&
+    test_when_finished "kill -CONT $watcher" &&
+    echo data >>gone/file &&
+    rm -r gone &&
+    kill -CONT "$watcher" &&
+    wait_for_line file actual &&
+    grep "^\[fid=.*name=.file.\] (path could not be resolved)\$" error
+'
+
 test_expect_success 'fsnotifywatch -vv prints debug lines to stderr' '
     mkdir counted &&
     start_watcher fsnotifywatch \
