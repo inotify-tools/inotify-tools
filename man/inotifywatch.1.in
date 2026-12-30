@@ -68,7 +68,63 @@ Output some helpful usage information.
 
 .TP
 .B \-v, \-\-verbose
-Output some extra information on standard error during execution.
+Output some extra information on standard error during execution: the number of
+watches, the timeout if there is one, and with
+.B \-\-recursive
+a line before and after each given path is set up (not with
+.B \-\-filesystem
+or
+.BR \-\-mount ).
+
+With fanotify, also output a line with the path when an event has an identifier
+that inotifywatch does not know yet:
+
+.nf
+[fid=a7b32d81.f8b559d4.12e8426c82;name='new'] /tmp/dir/new
+.fi
+
+With
+.B \-\-filesystem
+or
+.BR \-\-mount ,
+this line may be omitted if the directory where the event occurred has since been
+deleted.
+
+The identifier consists of the filesystem ID in two parts (the second one can be
+0 on Btrfs), the start of the file handle that the kernel reported, and the
+name.  The numbers are hexadecimal.
+
+If specified twice
+.RB ( \-vv ),
+also output a line for each event with an identifier that is read from fanotify,
+even if it is not counted:
+
+.nf
+fanotify_event: bytes=0, first_byte=92,
+this_bytes=92, event_len=92, fid_len=32,
+name_len=4, name=new
+.fi
+
+This is a single line, split here to fit.
+.IR event_len ,
+.I fid_len
+and
+.I name_len
+are the sizes of the event, the identifier without the name, and the name in
+bytes.  The size
+of the name includes padding, and is 0 for `.', the directory itself.  The other
+numbers describe the read buffer, for debugging inotifywatch itself.  With
+inotify,
+.B \-vv
+is the same as
+.BR \-v .
+
+When using
+.B \-vv
+with fanotify, do not redirect standard error to a file that is being watched,
+also through its directory or filesystem: each line written there can cause
+another event, and so another line.
+
 .TP
 .B @<file>
 When watching a directory tree recursively, exclude the specified file from
