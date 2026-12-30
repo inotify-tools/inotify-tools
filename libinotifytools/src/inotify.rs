@@ -298,6 +298,10 @@ pub struct Inotifytools {
     bytes: isize,
     this_bytes: isize,
     ret_off: usize,
+    /// Watch to count the last event for, if it isn't the one with its path.
+    count_wd: Option<i32>,
+    /// Watch with a path only for the last event, forgotten on the next read.
+    event_watch: Option<u64>,
     /// Descriptor from the last `IN_IGNORED`, forgotten on the next read.
     ignored_wd: Option<i32>,
 
@@ -354,6 +358,8 @@ impl Inotifytools {
             bytes: 0,
             this_bytes: 0,
             ret_off: 0,
+            count_wd: None,
+            event_watch: None,
             ignored_wd: None,
             evstr: Box::new([0; 1024]),
             fidname: Box::new([0; FIDNAME_SIZE]),
@@ -439,6 +445,7 @@ impl Inotifytools {
         // Descriptors start over, so unread events must not reach a new session.
         self.first_byte = 0;
         self.ignored_wd = None;
+        self.event_watch = None;
 
         self.by_wd.clear();
         self.by_fid.clear();
@@ -467,9 +474,25 @@ impl Inotifytools {
         self.by_wd.get(&wd).copied()
     }
 
+    /// Like `watch_from_wd`, but not for a path of only the last event.
+    fn real_watch_from_wd(&self, wd: i32) -> Option<u64> {
+        self.watch_from_wd(wd).filter(|&id| Some(id) != self.event_watch)
+    }
+
     #[cfg(target_os = "linux")]
     fn watch_from_fid(&self, f: &[u8]) -> Option<u64> {
         self.by_fid.get(&FidKey::new(f)).copied()
+    }
+
+    /// The watch of a file, or one of a symlink, see `fid::SYMLINK`.
+    #[cfg(target_os = "linux")]
+    fn watch_from_file(&self, f: &[u8]) -> Option<u64> {
+        self.watch_from_fid(f).or_else(|| {
+            let mut f = f.to_vec();
+            f.resize(f.len().max(fid::FID_HDR), 0);
+            fid::set_info_type(&mut f, fid::SYMLINK);
+            self.watch_from_fid(&f)
+        })
     }
 
     fn watch_from_filename(&self, filename: &[u8]) -> Option<u64> {
@@ -539,9 +562,11 @@ impl Inotifytools {
                 inserted = true;
             }
         }
+        // A path only for the last event must not take the name of a real watch.
+        let event_only = self.fanotify_mode && w.fid.is_none();
         let name = w.filename.to_bytes();
         let holder = self.watch_from_filename(name).map(|id| self.watch(id).wd);
-        if holder.map_or(true, |old| w.fid.is_none() && old != wd) {
+        if !event_only && holder.map_or(true, |old| w.fid.is_none() && old != wd) {
             self.take_filename(name, id, None);
             inserted = true;
         }
@@ -694,7 +719,7 @@ impl Inotifytools {
     /// Filename recorded for a watch (resolving fanotify filesystem watch
     /// fids).  The pointer stays valid until the watch is removed, renamed or
     /// forgotten after `IN_IGNORED`, or, for resolved fids, until the next
-    /// resolution.
+    /// resolution.  A path of only the last event is valid until the next read.
     fn filename_from_watch_id(&mut self, id: u64) -> *const c_char {
         let w = self.watch(id);
         if w.fid.is_none() || self.scope == WatchScope::Inode {
@@ -706,7 +731,7 @@ impl Inotifytools {
             // The filename of a directory watch always ends with '/'. Do not
             // use the last event, it may describe another watch.
             let is_dir = w.filename.as_bytes().ends_with(b"/");
-            if let Some(p) = self.filename_from_fid(&f, is_dir) {
+            if let Some(p) = self.filename_from_fid(&f, &[], &mut false, is_dir) {
                 if unsafe { *p } != 0 {
                     return p;
                 }
@@ -821,7 +846,7 @@ impl Inotifytools {
     /// Set the filename for a watch descriptor.
     pub fn set_filename_by_wd(&mut self, wd: i32, filename: &[u8]) {
         self.assert_init();
-        if let Some(id) = self.watch_from_wd(wd) {
+        if let Some(id) = self.real_watch_from_wd(wd) {
             self.rename_watch(id, filename);
         }
     }
@@ -886,7 +911,7 @@ impl Inotifytools {
     /// Remove a watch by watch descriptor.  Returns true on success or if
     /// the watch does not exist.
     pub fn remove_watch_by_wd(&mut self, wd: i32) -> bool {
-        self.remove_watch(self.watch_from_wd(wd))
+        self.remove_watch(self.real_watch_from_wd(wd))
     }
 
     /// Remove a watch by the filename used to establish it.
@@ -974,7 +999,7 @@ impl Inotifytools {
             let mut dirf: c_int = 0;
             #[cfg(target_os = "linux")]
             if wd == 0 {
-                match self.fanotify_encode_fid(&cpath, dirname.as_deref()) {
+                match self.fanotify_encode_fid(&cpath, dirname.as_deref(), follow) {
                     Some((f, d)) => {
                         fidv = Some(f);
                         dirf = d;
@@ -1016,8 +1041,15 @@ impl Inotifytools {
     /// failure. On return `handle[0]` is the handle length, or the required
     /// size when the buffer was too small.
     #[cfg(target_os = "linux")]
-    fn name_to_handle(&mut self, path: &CStr, handle: &mut [u32], mount_id: &mut c_int) -> c_int {
+    fn name_to_handle(
+        &mut self,
+        path: &CStr,
+        handle: &mut [u32],
+        mount_id: &mut c_int,
+        follow: bool,
+    ) -> c_int {
         let flags = self.at_handle_fid;
+        let follow = if follow { libc::AT_SYMLINK_FOLLOW } else { 0 };
         let mut encode_fid = |flags| {
             handle[0] = fid::MAX_FID_LEN as u32;
             unsafe {
@@ -1026,7 +1058,7 @@ impl Inotifytools {
                     path.as_ptr(),
                     handle.as_mut_ptr().cast(),
                     mount_id,
-                    flags,
+                    flags | follow,
                 )
             }
         };
@@ -1167,12 +1199,14 @@ impl Inotifytools {
     }
 
     /// Build the fid identifying a newly marked file (and register the
-    /// filesystem's mount fd).  Returns (fid, directory O_PATH fd).
+    /// filesystem's mount fd).  With `follow`, use the target of a symlink.
+    /// Returns (fid, directory O_PATH fd).
     #[cfg(target_os = "linux")]
     fn fanotify_encode_fid(
         &mut self,
         cpath: &CStr,
         dirname: Option<&[u8]>,
+        follow: bool,
     ) -> Option<(Vec<u8>, c_int)> {
         let fname = cpath.to_bytes();
         let mut f = vec![0u8; fid::FID_HDR];
@@ -1182,11 +1216,33 @@ impl Inotifytools {
             ceprint!("Statfs failed on ", fname, ": ", strerror(errno()), "\n");
             return None;
         }
-        let fsid: [u8; 8] = unsafe { mem::transmute_copy(&buf.f_fsid) };
-        f[4..12].copy_from_slice(&fsid);
-        // btrfs fsid.val[1] differs per subvolume. Hash the mount fd by val[0].
-        if buf.f_type as u32 as i64 == fid::BTRFS_SUPER_MAGIC {
-            fid::clear_fsid_val1(&mut f);
+        let set_fsid = |f: &mut [u8], buf: &libc::statfs| {
+            let fsid: [u8; 8] = unsafe { mem::transmute_copy(&buf.f_fsid) };
+            f[4..12].copy_from_slice(&fsid);
+            // btrfs fsid.val[1] differs per subvolume. Hash the mount fd by val[0].
+            if buf.f_type as u32 as i64 == fid::BTRFS_SUPER_MAGIC {
+                fid::clear_fsid_val1(f);
+            }
+        };
+        set_fsid(&mut f, &buf);
+
+        let is_link = self.scope == WatchScope::Inode && {
+            use std::os::unix::ffi::OsStrExt;
+            let path = std::path::Path::new(std::ffi::OsStr::from_bytes(fname));
+            path.symlink_metadata().map_or(false, |m| m.file_type().is_symlink())
+        };
+        let mut link_fid = is_link && follow;
+        if is_link && !follow {
+            // The symlink itself can be on another filesystem than its target.
+            let fd = unsafe { libc::open(cpath.as_ptr(), libc::O_PATH | libc::O_NOFOLLOW) };
+            if fd >= 0 {
+                if unsafe { libc::fstatfs(fd, &mut buf) } == 0 {
+                    let target = f.clone();
+                    set_fsid(&mut f, &buf);
+                    link_fid = f != target;
+                }
+                unsafe { libc::close(fd) };
+            }
         }
 
         // Lookup the filesystem or mount watch by fsid (and null fhandle).
@@ -1277,7 +1333,7 @@ impl Inotifytools {
 
         let mut handle = [0u32; (8 + fid::MAX_FID_LEN) / 4];
         let mut mount_id: c_int = 0;
-        let ret = self.name_to_handle(cpath, &mut handle, &mut mount_id);
+        let ret = self.name_to_handle(cpath, &mut handle, &mut mount_id, is_link && follow);
         let hb = handle[0] as usize;
         if ret != 0 || hb > fid::MAX_FID_LEN {
             ceprint!("Encode fid failed on ", fname, ": ", strerror(errno()), "\n");
@@ -1291,6 +1347,8 @@ impl Inotifytools {
             &mut f,
             if dirname.is_some() {
                 fid::FAN_EVENT_INFO_TYPE_DFID
+            } else if link_fid {
+                fid::SYMLINK
             } else {
                 fid::FAN_EVENT_INFO_TYPE_FID
             },
@@ -1309,11 +1367,62 @@ impl Inotifytools {
         Some((f, dirf))
     }
 
-    /// Resolve the path of a fid (+ name) into the internal filename
-    /// buffer.  Returns a pointer to it, or `None` to fall back to the
-    /// stored filename.
+    /// Like `filename_from_fid`, for an event of a file that is watched itself:
+    /// find its watch by `file`.  `None` if it isn't watched under the directory
+    /// and name in `f` anymore.
     #[cfg(target_os = "linux")]
-    fn filename_from_fid(&mut self, f: &[u8], is_dir: bool) -> Option<*const c_char> {
+    fn watched_file_path(&mut self, f: &[u8], file: &[u8]) -> Option<*const c_char> {
+        use std::{ffi::OsStr, os::unix::ffi::OsStrExt, path::Path};
+
+        let id = self.watch_from_file(file)?;
+        let path = Path::new(OsStr::from_bytes(self.watch(id).filename.to_bytes())).to_owned();
+        // It can be a symlink that is watched itself, or one to the file.
+        let itself = path.file_name().and_then(|name| {
+            let parent = Path::new(".").join(path.parent()?).canonicalize().ok()?;
+            Some(parent.join(name))
+        });
+        // Only look at the target if needed, it can be on a network that is down.
+        let target = std::iter::once_with(|| path.canonicalize().ok()).flatten();
+        for path in itself.into_iter().chain(target.filter(|p| p.parent().is_some())) {
+            let (parent, name) = (path.parent()?, path.file_name()?);
+            let full = cstring(path.as_os_str().as_bytes());
+            let full = full.to_bytes_with_nul();
+            // Printed lines are cut at MAX_STRLEN. Leave room for the rest of the line.
+            if full.len() > MAX_STRLEN / 2 {
+                continue;
+            }
+            let end = fid::FID_HDR + fid::handle_bytes(f) as usize;
+            if f.get(end..).and_then(|n| n.split(|&c| c == 0).next()) != Some(name.as_bytes()) {
+                continue;
+            }
+            let parent = cstring(parent.as_os_str().as_bytes());
+            // Not every filesystem has handles, so try it without a message first.
+            let mut handle = [0u32; (8 + fid::MAX_FID_LEN) / 4];
+            if self.name_to_handle(&parent, &mut handle, &mut 0, false) != 0 {
+                continue;
+            }
+            let dir = self.fanotify_encode_fid(&parent, None, false);
+            // Compare the filesystem and the handle.
+            if dir.map_or(false, |(dir, _)| f.get(4..end) == dir.get(4..)) {
+                self.fidname[..full.len()].copy_from_slice(full);
+                return Some(self.fidname.as_ptr().cast());
+            }
+        }
+        None
+    }
+
+    /// Resolve the path of a fid (+ name) into the internal filename
+    /// buffer.  `file` is the fid of the file itself, or empty.  `by_file` is
+    /// set if only that gave the path.  Returns a pointer to the buffer, or
+    /// `None` to fall back to the stored filename.
+    #[cfg(target_os = "linux")]
+    fn filename_from_fid(
+        &mut self,
+        f: &[u8],
+        file: &[u8],
+        by_file: &mut bool,
+        is_dir: bool,
+    ) -> Option<*const c_char> {
         let mut mount_fd = libc::AT_FDCWD;
         let mut mounted_at_root = false;
 
@@ -1341,6 +1450,20 @@ impl Inotifytools {
         let flags = if self_nondir_fid { libc::O_PATH } else { libc::O_DIRECTORY };
         let mut h = fid::aligned_handle(f);
         let mut dirf = unsafe { sys::open_by_handle_at(mount_fd, h.as_mut_ptr().cast(), flags) };
+        if dirf > 0 && mount_fd == libc::AT_FDCWD && self.scope == WatchScope::Inode {
+            // The same handle can be another file on another filesystem.
+            let mut here: libc::statfs = unsafe { mem::zeroed() };
+            if unsafe { libc::fstatfs(dirf, &mut here) } == 0 {
+                let fsid: [u8; 8] = unsafe { mem::transmute_copy(&here.f_fsid) };
+                // btrfs fsid.val[1] differs per subvolume, and is cleared in `f`.
+                let btrfs = here.f_type as u32 as i64 == fid::BTRFS_SUPER_MAGIC;
+                let len = if btrfs { 4 } else { 8 };
+                if f.get(4..4 + len) != Some(&fsid[..len]) {
+                    unsafe { libc::close(dirf) };
+                    dirf = -1;
+                }
+            }
+        }
         if dirf > 0 {
             // Got path by handle
         } else if self.scope != WatchScope::Inode {
@@ -1362,8 +1485,12 @@ impl Inotifytools {
             let id = match self.watch_from_fid(&key) {
                 Some(v) => v,
                 None => {
-                    ceprint!("Failed to lookup path by directory fid.\n");
-                    return None;
+                    let path = self.watched_file_path(f, file);
+                    *by_file = path.is_some();
+                    if !*by_file {
+                        ceprint!("Failed to lookup path by directory fid.\n");
+                    }
+                    return path;
                 }
             };
             let wdirf = self.watch(id).dirf;
@@ -1393,7 +1520,14 @@ impl Inotifytools {
         if len == 1 && buf[0] == b'/' && !mounted_at_root {
             buf[0] = 0;
             unsafe { libc::close(dirf) };
-            return Some(buf.as_ptr().cast());
+            if self.scope == WatchScope::Inode {
+                // "/", or a mount that doesn't have the directory
+                if let Some(path) = self.watched_file_path(f, file) {
+                    *by_file = true;
+                    return Some(path);
+                }
+            }
+            return Some(self.fidname.as_ptr().cast());
         }
         // Do not append '/' to a non-directory *_SELF path
         if !self_nondir_fid {
@@ -1607,6 +1741,9 @@ impl Inotifytools {
             let mut event_pid: pid_t = 0;
             self.error = 0;
             self.drop_ignored_watch();
+            if let Some(id) = self.event_watch.take() {
+                self.destroy_watch(id);
+            }
 
             let mut buffered = false;
             // first_byte is index into event buffer
@@ -1715,6 +1852,7 @@ impl Inotifytools {
 
             // more_events:
             self.ret_off = self.first_byte as usize;
+            self.count_wd = None;
             if self.fanotify_mode {
                 #[cfg(target_os = "linux")]
                 if !self.convert_fanotify_event(&mut event_pid) {
@@ -1767,7 +1905,7 @@ impl Inotifytools {
 
             if self.collect_stats {
                 let (wd, mask) = (self.rd_u32(self.ret_off) as i32, self.rd_u32(self.ret_off + 4));
-                self.record_stats(wd, mask);
+                self.record_stats(self.count_wd.unwrap_or(wd), mask);
             }
 
             return true;
@@ -1872,19 +2010,39 @@ impl Inotifytools {
         let mask = u64::from_ne_bytes(self.buf()[meta + 8..meta + 16].try_into().unwrap());
         if wd.is_none() {
             let is_dir = mask as u32 & IN_ISDIR as u32 != 0;
+            // After its directory and name, an event can have the file itself.
+            let end = (meta + event_len as usize).min(MAX_EVENTS * EVENT_SIZE);
+            let mut file = self.buf().get(fid_off + fid_bytes.len()..end).unwrap_or(&[]).to_vec();
+            if fid::handle_type(&file) == fid::FILEID_BTRFS_WITHOUT_PARENT {
+                fid::clear_fsid_val1(&mut file);
+            }
+            let mut by_file = false;
             let filename = self
-                .filename_from_fid(&fid_bytes, is_dir)
+                .filename_from_fid(&fid_bytes, &file, &mut by_file, is_dir)
                 .map(|p| unsafe { CStr::from_ptr(p) }.to_bytes().to_vec());
             let mut empty_path = false;
             if let Some(f) = filename.as_ref() {
                 if !f.is_empty() {
-                    match self.create_watch(0, Some(fid_bytes.clone()), f, 0) {
+                    // The directory can be renamed later, so check it each time.
+                    let key = if by_file { None } else { Some(fid_bytes.clone()) };
+                    match self.create_watch(0, key, f, 0) {
                         Some(w) => wd = Some(w),
                         None => return false,
+                    }
+                    if by_file {
+                        self.event_watch = wd.and_then(|w| self.watch_from_wd(w));
                     }
                 } else {
                     empty_path = true;
                 }
+            }
+
+            // Count events of a watched file, whether its path was found or not. The path
+            // can be the one of another watch by now.
+            // An event like MOVE_SELF only has the file.
+            if by_file || wd.is_none() {
+                let file = if file.is_empty() { &fid_bytes } else { &file };
+                self.count_wd = self.watch_from_file(file).map(|id| self.watch(id).wd);
             }
 
             // An empty path is a skipped event, so it stays quiet. Our own events
@@ -2271,7 +2429,7 @@ impl Inotifytools {
         if !self.collect_stats {
             return -1;
         }
-        let id = match self.watch_from_wd(wd) {
+        let id = match self.real_watch_from_wd(wd) {
             Some(v) => v,
             None => {
                 return -1;
@@ -2313,7 +2471,8 @@ impl Inotifytools {
         } else {
             (sort_event, true)
         };
-        let mut ids: Vec<u64> = self.by_wd.values().copied().collect();
+        let watches = self.by_wd.values().copied();
+        let mut ids: Vec<u64> = watches.filter(|&id| Some(id) != self.event_watch).collect();
         ids.sort_by(|a, b| {
             let (wa, wb) = (self.watch(*a), self.watch(*b));
             let i1 = wa.stats.get(event).unwrap_or(0);
@@ -3029,6 +3188,83 @@ mod tests {
             lib.cleanup();
             std::fs::remove_dir_all(&dir).unwrap();
         }
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn fanotify_does_not_change_later_inotify_counts() {
+        let (mut lib, dir) = new_session("counts");
+        let files = ["first", "a", "b"].map(|n| format!("{}/{}", dir, n));
+        std::os::unix::fs::symlink("a", &files[0]).unwrap();
+        for f in &files[1..] {
+            std::fs::write(f, b"").unwrap();
+        }
+        for (fanotify, watched) in [(true, &files[..1]), (false, &files[1..])] {
+            lib.cleanup();
+            let ready = lib.init(fanotify, WatchScope::Inode, 0)
+                && watched.iter().all(|f| lib.watch_file(f.as_bytes(), IN_ATTRIB));
+            if !ready {
+                assert!(fanotify); // It isn't supported everywhere.
+                continue;
+            }
+            lib.initialize_stats();
+            let last = watched.last().unwrap();
+            // Our own fanotify events are skipped.
+            assert!(std::process::Command::new("touch").arg(last).status().unwrap().success());
+            lib.next_event(5).expect("no event");
+            assert_eq!(lib.get_stat_total(IN_ATTRIB), 1);
+            let sorted = lib.watches_sorted_by_event(0);
+            assert!(!sorted.iter().any(|(w, _)| Some(w.0) == lib.event_watch));
+            if !fanotify {
+                assert_eq!(lib.get_stat_by_filename(last.as_bytes(), IN_ATTRIB), 1);
+            }
+        }
+        lib.cleanup();
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn event_paths_do_not_hide_watches() {
+        let (mut lib, dir) = new_session("event-path");
+        let dir = std::fs::canonicalize(dir).unwrap().into_os_string().into_string().unwrap();
+        let [link, file, old] = ["link", "file", "old"].map(|n| format!("{}/{}", dir, n));
+        let touch = |f: &str| {
+            assert!(std::process::Command::new("touch").arg(f).status().unwrap().success());
+        };
+        touch(&file);
+        std::os::unix::fs::symlink("file", &link).unwrap();
+        lib.cleanup();
+        if lib.init(true, WatchScope::Inode, 0) && lib.watch_file(link.as_bytes(), IN_ATTRIB) {
+            lib.initialize_stats();
+            touch(&file);
+            let wd = lib.next_event(5).expect("no event").wd;
+            // With a fid, the path was found by its directory, as usually for root.
+            if lib.watch_from_wd(wd).map_or(false, |id| lib.watch(id).fid.is_none()) {
+                assert_eq!(lib.filename_from_wd(wd), file.as_bytes());
+                assert_eq!(lib.wd_from_filename(file.as_bytes()), -1);
+                assert_eq!(lib.get_num_watches(), 1);
+                assert_eq!(lib.get_stat_by_wd(wd, IN_ATTRIB), -1);
+                lib.set_filename_by_wd(wd, b"renamed");
+                assert_eq!(lib.wd_from_filename(b"renamed"), -1);
+                assert!(lib.remove_watch_by_wd(wd)); // no such watch
+                assert_eq!(lib.filename_from_wd(wd), file.as_bytes());
+
+                std::fs::rename(&file, &old).unwrap();
+                touch(&file);
+                assert!(lib.watch_file(file.as_bytes(), IN_ATTRIB));
+                for f in [&old, &file] {
+                    touch(f);
+                    let wd = lib.next_event(5).expect("no event").wd;
+                    assert_ne!(wd, lib.wd_from_filename(file.as_bytes()));
+                    assert_eq!(lib.get_num_watches(), 2);
+                }
+                assert_eq!(lib.get_stat_by_filename(link.as_bytes(), IN_ATTRIB), 2);
+                assert_eq!(lib.get_stat_by_filename(file.as_bytes(), IN_ATTRIB), 1);
+            }
+        }
+        lib.cleanup();
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

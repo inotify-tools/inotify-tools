@@ -30,6 +30,9 @@ pub const FAN_EVENT_ON_CHILD: i32 = 0x0800_0000;
 pub const FAN_EVENT_INFO_TYPE_FID: u8 = 1;
 pub const FAN_EVENT_INFO_TYPE_DFID_NAME: u8 = 2;
 pub const FAN_EVENT_INFO_TYPE_DFID: u8 = 3;
+/// Not from the kernel: marks the fid of a file that is watched through a symlink, or of a
+/// symlink that is watched itself and leads to another filesystem.
+pub const SYMLINK: u8 = 0;
 
 /// `sizeof(struct fanotify_event_fid)`
 pub const FID_HDR: usize = 20;
