@@ -516,7 +516,8 @@ impl Inotifytools {
         let id = self.next_id;
         self.next_id += 1;
         let w = Box::new(Watch {
-            file: if fid.is_none() { file_at(filename) } else { None },
+            // A rename moves a symlink, not its target.
+            file: if fid.is_none() { file_id(filename, false) } else { None },
             fid,
             filename: cstring(filename),
             target: None,
@@ -599,7 +600,7 @@ impl Inotifytools {
 
     fn is_at(&self, id: u64, path: &[u8]) -> bool {
         let file = self.watch(id).file;
-        file.is_some() && file == file_at(path)
+        file.is_some() && file == file_id(path, false)
     }
 
     /// A watch leaves its filename, so no exchange of that name can follow.
@@ -917,7 +918,8 @@ impl Inotifytools {
         for &fname in filenames {
             let cpath = cstring(fname);
             let fname = cpath.to_bytes();
-            let target = if self.fanotify_mode { None } else { target_at(fname, events) };
+            let follow = events & IN_DONT_FOLLOW == 0;
+            let target = if self.fanotify_mode { None } else { file_id(fname, follow) };
             let wd: c_int;
             if self.fanotify_mode {
                 #[cfg(target_os = "linux")]
@@ -983,7 +985,7 @@ impl Inotifytools {
             let _ = &dirname;
             self.create_watch(wd, fidv, &filename, dirf);
             if let Some(id) = self.watch_from_wd(wd) {
-                let same = target.is_some() && target == target_at(fname, events);
+                let same = target.is_some() && target == file_id(fname, follow);
                 self.watches.get_mut(&id).unwrap().target = target.filter(|_| same);
             }
         }
@@ -2420,22 +2422,12 @@ pub fn is_excluded(next_file: &[u8], exclude_list: &HashSet<Vec<u8>>) -> bool {
     exclude_list.contains(name) || exclude_list.contains(next_file)
 }
 
-/// Device and inode of the file at `path` (not following symlinks, a rename
-/// moves the link).
-fn file_at(path: &[u8]) -> Option<(u64, u64)> {
+/// Device and inode of the file at `path`, or of its target if `follow` is set.
+pub fn file_id(path: &[u8], follow: bool) -> Option<(u64, u64)> {
     use std::os::unix::{ffi::OsStrExt, fs::MetadataExt};
-    let meta = std::fs::symlink_metadata(std::ffi::OsStr::from_bytes(path)).ok()?;
-    Some((meta.dev(), meta.ino()))
-}
-
-/// Device and inode of the file that a watch on `path` is for.
-fn target_at(path: &[u8], events: i32) -> Option<(u64, u64)> {
-    use std::os::unix::{ffi::OsStrExt, fs::MetadataExt};
-    if events & IN_DONT_FOLLOW != 0 {
-        return file_at(path);
-    }
-    let meta = std::fs::metadata(std::ffi::OsStr::from_bytes(path)).ok()?;
-    Some((meta.dev(), meta.ino()))
+    let path = std::ffi::OsStr::from_bytes(path);
+    let meta = if follow { std::fs::metadata(path) } else { std::fs::symlink_metadata(path) };
+    meta.ok().map(|m| (m.dev(), m.ino()))
 }
 
 /// Whether `path` is a directory (not following symlinks).  Prints a

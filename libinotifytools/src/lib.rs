@@ -19,6 +19,6 @@ mod inotify;
 pub mod sys;
 
 pub use inotify::{
-    is_excluded, isdir, str_to_event, str_to_event_sep, Event, EventPath, Inotifytools, NString,
-    WatchRef, WatchScope, WatchStats, MAX_STRLEN,
+    file_id, is_excluded, isdir, str_to_event, str_to_event_sep, Event, EventPath, Inotifytools,
+    NString, WatchRef, WatchScope, WatchStats, MAX_STRLEN,
 };

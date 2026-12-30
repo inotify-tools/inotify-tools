@@ -83,6 +83,38 @@ test_expect_success 'new files with the old name of the log are reported' '
     exec 7<&-
 '
 
+# Not a regular file, but it can be watched, and then our writes come back as
+# events
+test_expect_success LINUX 'writes to a watched named pipe are not reported' '
+    mkfifo pipe &&
+    touch other &&
+    exec 7<>pipe &&
+    start_watcher inotifywait "Watches established." \
+        --monitor --event MODIFY --outfile pipe pipe other &&
+    echo data >pipe &&
+    echo data >>other &&
+    { timeout 1 cat <&7 >lines || true; } &&
+    kill -0 "$watcher" &&
+    printf "%s\n" data "other MODIFY " >expect &&
+    test_cmp expect lines &&
+    exec 7<&-
+'
+
+test_expect_success LINUX 'writes to a pipe watched as /proc/self/fd/1 are not reported' '
+    rm -f error &&
+    touch other &&
+    {
+        ../../src/inotifywait --monitor --event MODIFY /proc/self/fd/1 other \
+            2>error &
+        watcher=$!
+        wait_for_line "Watches established." error && echo data &&
+            echo data >>other && sleep 1
+        kill "$watcher" && echo "still running"
+    } | cat >lines &&
+    printf "%s\n" data "other MODIFY " "still running" >expect &&
+    test_cmp expect lines
+'
+
 # On Linux, this also removes the setuid bit, in the same event
 test_expect_success LINUX,NOT_ROOT 'another program empties a setuid log' '
     mkdir setuid &&

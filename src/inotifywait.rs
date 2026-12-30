@@ -4,8 +4,7 @@ mod common;
 mod exists;
 
 use std::ffi::{CString, OsStr};
-use std::fs::{self, File, Metadata};
-use std::io;
+use std::fs::{self, File};
 use std::mem::ManuallyDrop;
 use std::os::unix::{ffi::OsStrExt, fs::MetadataExt, io::FromRawFd};
 use std::path::Path;
@@ -14,7 +13,7 @@ use common::*;
 use exists::PathType;
 use inotifytools::cio::{self, cstring, errno, strerror};
 use inotifytools::consts::*;
-use inotifytools::{cat, ceprint, cprint, Event, Inotifytools, WatchScope, MAX_STRLEN};
+use inotifytools::{cat, ceprint, cprint, file_id, Event, Inotifytools, WatchScope, MAX_STRLEN};
 use libc::{c_int, c_long};
 
 #[derive(Default)]
@@ -200,8 +199,10 @@ fn prepare_output(o: &Opts) -> bool {
     true
 }
 
-fn file_id(meta: io::Result<Metadata>) -> Option<(u64, u64)> {
-    meta.ok().map(|m| (m.dev(), m.ino()))
+/// Whether stdout has a path, so that it can be in a watched directory. Pipes
+/// and sockets have none, but named pipes and terminals do.
+fn output_has_path() -> bool {
+    fs::read_link("/proc/self/fd/1").map_or(true, |link| link.is_absolute())
 }
 
 /// Whether `event` is a write to our own output. inotify doesn't tell who
@@ -215,7 +216,7 @@ fn is_output_write(lib: &mut Inotifytools, event: &Event) -> bool {
     let out = ManuallyDrop::new(unsafe { File::from_raw_fd(libc::STDOUT_FILENO) });
     let meta = out.metadata();
     let only_name = meta.as_ref().map_or(false, |m| m.nlink() == 1);
-    let out = file_id(meta);
+    let out = meta.ok().map(|m| (m.dev(), m.ino()));
     let watched = lib.file_from_wd(event.wd);
     if out.is_none() || watched.is_none() {
         return false;
@@ -234,12 +235,12 @@ fn is_output_write(lib: &mut Inotifytools, event: &Event) -> bool {
         Path::new(OsStr::from_bytes(path.dirname())).join(name)
     };
     let dir = log.parent().unwrap_or(&log);
-    let leads_to_out = || file_id(fs::symlink_metadata(&log)) == out;
+    let leads_to_out = || file_id(log.as_os_str().as_bytes(), false) == out;
     // Compare the directory itself, as another one can have its path by now.
     // Check the file again in case the directory was replaced in between.
     log.file_name() == Some(name)
         && leads_to_out()
-        && file_id(dir.metadata()) == watched
+        && file_id(dir.as_os_str().as_bytes(), true) == watched
         && leads_to_out()
         // Linux adds this to the name of a deleted file.
         && !name.as_bytes().ends_with(b" (deleted)")
@@ -393,6 +394,8 @@ fn real_main() -> i32 {
         return EXIT_FAILURE;
     }
 
+    let output_has_path = output_has_path();
+
     // Now wait till we get event
     let last_event = loop {
         let event = match lib.next_event(o.timeout) {
@@ -409,7 +412,12 @@ fn real_main() -> i32 {
         // Each line would cause another one, endlessly. fanotify events tell
         // who caused them, so the library skips our own. Don't print this one,
         // but handle it below, as it ends a move that has only one half.
-        let own = o.monitor && !o.fanotify && is_output_write(&mut lib, &event);
+        let own = o.monitor
+            && !o.fanotify
+            // Without a name, the event is for a watched file, and even a pipe
+            // can be watched as /dev/stdout.
+            && (output_has_path || event.name.is_empty())
+            && is_output_write(&mut lib, &event);
         let mask = if own { 0 } else { event.mask as i32 };
         // New directories bypass the library filter on recursive watches so
         // that we can watch their children, not necessarily report the event.
