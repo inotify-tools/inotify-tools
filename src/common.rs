@@ -539,14 +539,16 @@ fn resolve(
 /// Follows directory creation and moves to keep recursive watches current.
 pub struct MoveTracker {
     moved_from: Option<Vec<u8>>,
+    /// Cookie of the last MOVED_FROM.
+    cookie: u32,
     /// Directories not to watch when they appear.
     exclude_dirs: HashSet<Vec<u8>>,
 }
 
 impl MoveTracker {
     pub fn new(list: FileList, recursive: bool) -> MoveTracker {
-        let mut exclude_dirs = list.exclude_files;
-        if recursive && !exclude_dirs.is_empty() {
+        let mut exclude_dirs = if recursive { list.exclude_files } else { HashSet::new() };
+        if !exclude_dirs.is_empty() {
             let cwd = current_dir();
             let mut links = HashMap::new();
             // Listed paths, the symlinks they use, and everything above those:
@@ -560,7 +562,31 @@ impl MoveTracker {
             // No lookup for exclusions, as that could hang or trigger a mount.
             exclude_dirs.retain(|dir| !keep.contains(&resolve(&mut links, cwd.clone(), None, dir)));
         }
-        MoveTracker { moved_from: None, exclude_dirs }
+        MoveTracker { moved_from: None, cookie: 0, exclude_dirs }
+    }
+
+    /// To be called before waiting for the next event, for `is_hidden`.
+    pub fn settle(&self, lib: &mut Inotifytools) {
+        if !self.exclude_dirs.is_empty() && self.moved_from.is_none() {
+            lib.settle_filenames();
+        }
+    }
+
+    /// Whether the directory of `wd` was renamed to an excluded path.  It stays watched, so that
+    /// nothing is missed if it is renamed back.
+    pub fn is_hidden(&self, lib: &Inotifytools, wd: i32) -> bool {
+        if self.exclude_dirs.is_empty() {
+            return false;
+        }
+        lib.filenames_match(wd, |name| {
+            // "excluded/../dir/" isn't in "excluded/".
+            let start = name.windows(4).rposition(|w| w == b"/../").map_or(0, |i| i + 4);
+            let mut ends = (start..name.len()).filter(|&i| name[i] == b'/');
+            // Files are only watched if listed.  After MOVED_FROM, it can be anywhere.
+            name.ends_with(b"/")
+                && !self.moved_from.as_ref().map_or(false, |mf| name.starts_with(mf))
+                && ends.any(|i| is_excluded(&name[..=i], &self.exclude_dirs))
+        })
     }
 
     /// Handle an event.  With `announce`, new directories are reported
@@ -581,13 +607,29 @@ impl MoveTracker {
                 if !lib.remove_watch_by_filename(mf) {
                     out(cat!("Error removing watch on ", mf, ": ", strerror(lib.error()), "\n"));
                 }
+                // Its subdirectories are still watched.
+                lib.filenames_unsure();
                 self.moved_from = None;
             }
+        }
+        if mask & IN_Q_OVERFLOW != 0 {
+            lib.filenames_unsure();
         }
         if !recursive {
             return;
         }
 
+        // A move into the tree on its own is handled like a create below.
+        // Only distrust a pair if the cookies differ or a parent has the wrong name.
+        let is_dir = mask & IN_ISDIR != 0;
+        if !self.exclude_dirs.is_empty()
+            && (mask & IN_MOVE != 0 && is_dir && !lib.renames_match(event.wd)
+                || mask & IN_MOVED_TO != 0
+                    && self.moved_from.is_some()
+                    && event.cookie != self.cookie)
+        {
+            lib.filenames_unsure();
+        }
         if mask & IN_CREATE != 0 || (self.moved_from.is_none() && mask & IN_MOVED_TO != 0) {
             // New file - if it is a directory, watch it
             let new_file = match lib.dirpath_from_event(event) {
@@ -605,11 +647,9 @@ impl MoveTracker {
                 out(cat!("Couldn't watch new directory ", new_file, ": ", e, "\n"));
             }
         } else if mask & IN_MOVED_FROM != 0 {
-            self.moved_from = lib.dirpath_from_event(event);
-            // if not watched...
-            if lib.wd_from_filename(self.moved_from.as_deref().unwrap_or_default()) == -1 {
-                self.moved_from = None;
-            }
+            self.moved_from =
+                lib.dirpath_from_event(event).filter(|name| lib.moving_directory(name));
+            self.cookie = event.cookie;
         } else if mask & IN_MOVED_TO != 0 {
             if let Some(mf) = self.moved_from.take() {
                 let new_name = lib.dirpath_from_event(event).unwrap_or_default();

@@ -95,6 +95,255 @@ test_expect_success 'moved-in @<dir> is not watched, also below a new parent' '
     test_cmp expect actual
 '
 
+test_expect_success 'a directory is not reported while it is renamed to @<dir>' '
+    mkdir -p renamed/dir/sub &&
+    start_watch --monitor --format %w%f renamed @renamed/skip &&
+    mv renamed/dir renamed/skip &&
+    touch_and_wait renamed/created &&
+    touch renamed/skip/hidden renamed/skip/sub/hidden &&
+    mkdir renamed/skip/new &&
+    touch_and_wait renamed/ready &&
+    mv renamed/skip renamed/dir && touch renamed/dir/first renamed/dir/new/first &&
+    touch_and_wait renamed/dir/sub/last &&
+    printf "renamed/%s\n" created ready dir/first dir/new/first dir/sub/last >expect &&
+    test_cmp expect actual
+'
+
+test_expect_success 'late events from a directory that became @<dir> are only followed out of it' '
+    mkdir -p late/dir/sub &&
+    start_watch --monitor --format %w%f late @late/skip &&
+    kill -STOP "$watcher" &&
+    mv late/dir late/skip &&
+    mkdir late/skip/new &&
+    mv late/skip/sub late/back &&
+    touch late/back/first &&
+    mv late/back late/final &&
+    kill -CONT "$watcher" &&
+    touch_and_wait late/ready &&
+    touch late/skip/new/hidden &&
+    touch_and_wait late/final/last &&
+    printf "late/%s\n" back/first ready final/last >expect &&
+    test_cmp expect actual
+'
+
+test_expect_success '@<dir> applies to a directory whose parent is renamed' '
+    mkdir -p parent/old/dir &&
+    start_watch --monitor --format %w%f parent @parent/new/dir/ &&
+    mv parent/old parent/new &&
+    touch_and_wait parent/created &&
+    touch parent/new/dir/hidden &&
+    touch_and_wait parent/new/last &&
+    printf "parent/%s\n" created new/last >expect &&
+    test_cmp expect actual
+'
+
+test_expect_success 'a directory that is mistaken for @<dir> is still reported' '
+    mkdir -p swapped/dir swapped/other outside/skip &&
+    start_watch --monitor --format %f swapped @swapped/skip &&
+    mv swapped/dir outside/dir &&
+    mv outside/skip swapped/skip &&
+    mv swapped/other outside/other &&
+    mv outside/dir swapped/dir &&
+    touch swapped/created && wait_for_line created actual &&
+    touch swapped/dir/seen &&
+    touch swapped/last && wait_for_line last actual &&
+    printf "%s\n" created seen last >expect &&
+    test_cmp expect actual
+'
+
+test_expect_success 'files are still reported after @<dir> is moved into a new directory' '
+    mkdir -p out/dir/sub &&
+    start_watch --monitor --format %f out @out/skip &&
+    mv out/dir out/skip &&
+    touch out/ready && wait_for_line ready actual &&
+    kill -STOP "$watcher" &&
+    mkdir out/new &&
+    mv out/skip out/new/dir &&
+    touch out/new/dir/sub/first out/new/dir/sub/second &&
+    mv out/new out/final &&
+    kill -CONT "$watcher" &&
+    wait_for_line second actual &&
+    grep -Fx first actual
+'
+
+test_expect_success 'files are still reported while @<dir> is outside for a moment' '
+    mkdir -p moment/dir/sub &&
+    start_watch --monitor --format %f moment @moment/skip &&
+    mv moment/dir moment/skip &&
+    touch moment/ready && wait_for_line ready actual &&
+    kill -STOP "$watcher" &&
+    mv moment/skip moved-out &&
+    touch moved-out/sub/first moved-out/sub/second &&
+    mv moved-out moment/skip &&
+    kill -CONT "$watcher" &&
+    wait_for_line second actual
+'
+
+test_expect_success 'files are still reported after @<dir> came back from outside' '
+    mkdir -p back/dir/sub &&
+    start_watch --monitor --format %f back @back/skip &&
+    mv back/dir back/skip &&
+    touch back/renamed && wait_for_line renamed actual &&
+    mv back/skip came-back &&
+    touch back/outside && wait_for_line outside actual &&
+    mv came-back back/skip &&
+    touch back/ready && wait_for_line ready actual &&
+    sleep 1 &&
+    kill -STOP "$watcher" &&
+    mkdir back/new &&
+    mv back/skip/sub back/new/sub &&
+    touch back/new/sub/first &&
+    mv back/new/sub back/skip/sub &&
+    kill -CONT "$watcher" &&
+    wait_for_line first actual
+'
+
+test_expect_success 'files are still reported after another directory replaced @<dir>' '
+    mkdir -p staged/dir/sub &&
+    start_watch --monitor --format %f staged @staged/skip &&
+    mv staged/dir staged/skip &&
+    touch staged/ready && wait_for_line ready actual &&
+    kill -STOP "$watcher" &&
+    mkdir -p staged/new/empty &&
+    mv staged/skip staged/new/dir &&
+    mv staged/new/empty staged/skip &&
+    touch staged/new/dir/first staged/new/dir/sub/second &&
+    rmdir staged/skip &&
+    mv staged/new/dir staged/skip &&
+    kill -CONT "$watcher" &&
+    wait_for_line second actual &&
+    grep -Fx first actual
+'
+
+mkdir ex1 ex2 && mv --exchange -T ex1 ex2 2>/dev/null && test_set_prereq EXCHANGE
+
+test_expect_success EXCHANGE 'files are still reported after @<dir> was exchanged' '
+    mkdir -p exch/dir/sub exch/skip/sub exch/new outside &&
+    start_watch --monitor --format %f exch @exch/skip &&
+    kill -STOP "$watcher" &&
+    mv --exchange -T exch/dir exch/skip &&
+    mv exch/skip outside/skip &&
+    mv outside/skip exch/skip &&
+    mkdir exch/made &&
+    mv exch/skip/sub exch/made/sub &&
+    touch exch/made/sub/x &&
+    mv exch/made/sub exch/skip/sub &&
+    mv exch/skip exch/new/skip &&
+    kill -CONT "$watcher" &&
+    touch exch/away && wait_for_line away actual &&
+    mv exch/new/skip exch/skip &&
+    touch exch/ready && wait_for_line ready actual &&
+    sleep 1 &&
+    kill -STOP "$watcher" &&
+    mv exch/skip/sub exch/made/sub &&
+    touch exch/made/sub/first &&
+    mv exch/made/sub exch/skip/sub &&
+    kill -CONT "$watcher" &&
+    wait_for_line first actual
+'
+
+test_expect_success 'files are still reported while a listed directory is somewhere else' '
+    mkdir -p top/dir &&
+    start_watch --monitor --format %f top @top/skip &&
+    mv top/dir top/skip &&
+    touch top/ready && wait_for_line ready actual &&
+    mv top top-moved &&
+    touch top-moved/away && wait_for_line away actual &&
+    sleep 1 &&
+    kill -STOP "$watcher" &&
+    touch top-moved/skip/first &&
+    mv top-moved top &&
+    kill -CONT "$watcher" &&
+    wait_for_line first actual
+'
+
+test_expect_success 'files are still reported while a listed symlink is somewhere else' '
+    mkdir -p real/dir links &&
+    ln -s ../real links/dir &&
+    start_watch --monitor --format %f links links/dir @links/dir/skip &&
+    mv links/dir/dir links/dir/skip &&
+    touch links/ready && wait_for_line ready actual &&
+    sleep 1 &&
+    kill -STOP "$watcher" &&
+    mv links/dir links/moved &&
+    touch links/moved/skip/first &&
+    mv links/moved links/dir &&
+    kill -CONT "$watcher" &&
+    wait_for_line first actual
+'
+
+test_expect_success 'renames of a listed directory do not extend the timeout' '
+    mkdir waiting &&
+    start_watch --monitor waiting @waiting/skip &&
+    {
+        (
+            for _ in $(seq 100); do
+                mv waiting away && mv away waiting && sleep 0.05 || exit 1
+            done
+            touch finished
+        ) &
+    } &&
+    renames=$! &&
+    test_when_finished "kill $renames; wait $renames; :" &&
+    finish_watch 2 &&
+    kill -0 "$renames" &&
+    test ! -e finished
+'
+
+test_expect_success 'files are still reported if a filter hides that @<dir> was renamed' '
+    mkdir -p filtered/dir/sub &&
+    start_watch --monitor --exclude "sub/?$" --format %f filtered @filtered/skip &&
+    mv filtered/dir filtered/skip &&
+    touch filtered/ready && wait_for_line ready actual &&
+    kill -STOP "$watcher" &&
+    mv filtered/skip/sub filtered/seen &&
+    touch filtered/seen/first &&
+    mv filtered/seen filtered/skip/sub &&
+    kill -CONT "$watcher" &&
+    wait_for_line first actual
+'
+
+test_expect_success '@<dir> applies again after several quick renames' '
+    mkdir -p quick/dir quick/one &&
+    start_watch --monitor --format %f quick @quick/skip &&
+    kill -STOP "$watcher" &&
+    mv quick/dir quick/skip &&
+    mv quick/one quick/two &&
+    mv quick/two quick/one &&
+    kill -CONT "$watcher" &&
+    touch quick/ready && wait_for_line ready actual &&
+    sleep 1 &&
+    touch quick/skip/hidden &&
+    touch quick/last && wait_for_line last actual &&
+    ! grep hidden actual
+'
+
+test_expect_success 'the target of a symlink in @<dir> is still reported' '
+    mkdir -p linked/dir target &&
+    ln -s ../../target linked/dir/link &&
+    start_watch --monitor --format %f linked linked/dir/link target @linked/skip &&
+    mv linked/dir linked/skip &&
+    mkdir target/new && wait_for_line new actual &&
+    touch linked/ready && wait_for_line ready actual &&
+    touch target/new/seen && wait_for_line seen actual
+'
+
+test_expect_success 'two renames in a row replace @<dir> below a listed symlink' '
+    mkdir -p releases/old releases/tmp/sub &&
+    ln -s releases current &&
+    start_watch --monitor --format %w%f current @current/build &&
+    mv current/old current/build &&
+    touch_and_wait current/ready &&
+    kill -STOP "$watcher" &&
+    mv current/build current/prev &&
+    mv current/tmp current/build &&
+    touch current/build/sub/hidden current/prev/seen &&
+    kill -CONT "$watcher" &&
+    wait_for_line current/prev/seen actual &&
+    printf "current/%s\n" ready prev/seen >expect &&
+    test_cmp expect actual
+'
+
 test_expect_success 'explicitly included paths are watched again despite @<dir>' '
     mkdir -p both/skip both/parent/keep incoming/parent/keep &&
     start_watch --monitor --format %w%f both @both/skip both/skip \

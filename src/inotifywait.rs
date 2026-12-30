@@ -8,6 +8,7 @@ use std::fs::{self, File};
 use std::mem::ManuallyDrop;
 use std::os::unix::{ffi::OsStrExt, fs::MetadataExt, io::FromRawFd};
 use std::path::Path;
+use std::time::{Duration, Instant};
 
 use common::*;
 use exists::PathType;
@@ -341,6 +342,10 @@ fn real_main() -> i32 {
     let orig_events = events;
     if o.monitor && o.recursive != 0 {
         events |= IN_CREATE | IN_MOVED_TO | IN_MOVED_FROM;
+        if !o.fanotify && !list.exclude_files.is_empty() {
+            // The library needs it to know if filenames are right.
+            events |= IN_MOVE_SELF;
+        }
     }
 
     if o.no_dereference {
@@ -389,6 +394,8 @@ fn real_main() -> i32 {
     }
 
     let mut moves = MoveTracker::new(list, o.monitor && recursive);
+    // Now, as directories can be renamed right after the message below.
+    moves.settle(&mut lib);
 
     if o.quiet == 0 {
         output_error(sysl, cat!("Watches established.\n"));
@@ -403,14 +410,22 @@ fn real_main() -> i32 {
 
     // Now wait till we get event
     let last_event = loop {
-        let event = match lib.next_event(o.timeout) {
-            Some(v) => v,
-            None => {
-                if lib.error() == 0 {
-                    return EXIT_TIMEOUT;
+        let start = Instant::now();
+        let event = loop {
+            moves.settle(&mut lib);
+            let limit = (o.timeout > 0)
+                .then(|| Duration::from_secs(o.timeout as u64).saturating_sub(start.elapsed()));
+            match lib.next_event_timeout(limit) {
+                // Only the library needs this one.  Don't extend the timeout for it.
+                Some(event) if event.mask as i32 & IN_MOVE_SELF & !orig_events != 0 => {}
+                Some(event) => break event,
+                None => {
+                    if lib.error() == 0 {
+                        return EXIT_TIMEOUT;
+                    }
+                    output_error(sysl, cat!(strerror(lib.error()), "\n"));
+                    return EXIT_FAILURE;
                 }
-                output_error(sysl, cat!(strerror(lib.error()), "\n"));
-                return EXIT_FAILURE;
             }
         };
 
@@ -431,13 +446,14 @@ fn real_main() -> i32 {
             || !recursive
             || !is_new_directory_event(mask)
             || lib.event_matches_filter(&event);
-        if report && o.quiet < 2 && mask & orig_events != 0 {
+        let recursive = o.monitor && recursive;
+        let hidden = || recursive && moves.is_hidden(&lib, event.wd);
+        if report && o.quiet < 2 && mask & orig_events != 0 && !hidden() {
             output_event(&mut lib, &o, &event);
         }
 
         // TODO: replace filename of renamed filesystem watch entries
         if scope == WatchScope::Inode {
-            let recursive = o.monitor && o.recursive != 0;
             moves.handle(&mut lib, &event, recursive, events, o.quiet == 0, &mut out);
         }
 
