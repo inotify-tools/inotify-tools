@@ -212,6 +212,17 @@ fn is_output_write(lib: &mut Inotifytools, event: &Event) -> bool {
     if event.mask as i32 != IN_MODIFY {
         return false;
     }
+    // Our writes are reported under the name in this link. Other names of the
+    // log are for other programs. Most events are for files with another name,
+    // so check that first.
+    let mut link = None;
+    if cfg!(target_os = "linux") && !event.name.is_empty() {
+        let log = fs::read_link("/proc/self/fd/1").unwrap_or_default();
+        if log.file_name() != Some(OsStr::from_bytes(&event.name)) {
+            return false;
+        }
+        link = Some(log);
+    }
     // ManuallyDrop, so that stdout stays open.
     let out = ManuallyDrop::new(unsafe { File::from_raw_fd(libc::STDOUT_FILENO) });
     let meta = out.metadata();
@@ -226,14 +237,8 @@ fn is_output_write(lib: &mut Inotifytools, event: &Event) -> bool {
     if name.is_empty() {
         return watched == out;
     }
-    let log = if cfg!(target_os = "linux") {
-        // Our writes are reported under the name in this link. Other names of
-        // the log are for other programs.
-        fs::read_link("/proc/self/fd/1").unwrap_or_default()
-    } else {
-        // FreeBSD reports them under each name of the log.
-        Path::new(OsStr::from_bytes(path.dirname())).join(name)
-    };
+    // FreeBSD reports them under each name of the log.
+    let log = link.unwrap_or_else(|| Path::new(OsStr::from_bytes(path.dirname())).join(name));
     let dir = log.parent().unwrap_or(&log);
     let leads_to_out = || file_id(log.as_os_str().as_bytes(), false) == out;
     // Compare the directory itself, as another one can have its path by now.
