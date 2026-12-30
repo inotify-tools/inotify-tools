@@ -145,12 +145,12 @@ Output events to <file> rather than stdout.
 .B Note:
 With \-\-monitor or \-\-daemon, keep <file> outside the watched directory,
 filesystem or mount, or \-\-exclude it.  Otherwise each event written to it can
-cause another one, endlessly.  With fanotify, the program ignores its own
-writes, but
+cause another one, endlessly.  inotifywait normally ignores its own writes, but
 .BR tee (1)
 writing the log or
 .B tail \-f
-reading it can still cause a loop.
+reading it can still cause a loop.  Without fanotify, deleting <file> can cause
+one too, and MODIFY events from other programs for <file> may be skipped.
 .TP
 .B \-s, \-\-syslog
 Output errors to
