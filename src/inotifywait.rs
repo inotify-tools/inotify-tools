@@ -409,23 +409,29 @@ fn real_main() -> i32 {
     let output_has_path = output_has_path();
 
     // Now wait till we get event
+    let timeout = (o.timeout > 0).then(|| Duration::from_secs(o.timeout as u64));
+    let mut start = Instant::now();
+    let mut expired = false;
     let last_event = loop {
-        let start = Instant::now();
-        let event = loop {
-            moves.settle(&mut lib);
-            let limit = (o.timeout > 0)
-                .then(|| Duration::from_secs(o.timeout as u64).saturating_sub(start.elapsed()));
-            match lib.next_event_timeout(limit) {
-                // Only the library needs this one.  Don't extend the timeout for it.
-                Some(event) if event.mask as i32 & IN_MOVE_SELF & !orig_events != 0 => {}
-                Some(event) => break event,
-                None => {
-                    if lib.error() == 0 {
-                        return EXIT_TIMEOUT;
-                    }
+        moves.settle(&mut lib);
+        let left = timeout.map(|t| t.saturating_sub(start.elapsed()));
+        // An event to print can be queued behind hidden ones.  Don't wait for more of them.
+        expired |= left == Some(Duration::ZERO);
+        lib.only_queued(expired);
+        let event = match lib.next_event_timeout(left) {
+            // Only the library needs this one.  Don't extend the timeout for it.
+            Some(event) if event.mask as i32 & IN_MOVE_SELF & !orig_events != 0 => continue,
+            Some(event) => event,
+            None => {
+                if lib.error() != 0 {
                     output_error(sysl, cat!(strerror(lib.error()), "\n"));
                     return EXIT_FAILURE;
                 }
+                if expired {
+                    return EXIT_TIMEOUT;
+                }
+                expired = true;
+                continue;
             }
         };
 
@@ -447,8 +453,8 @@ fn real_main() -> i32 {
             || !is_new_directory_event(mask)
             || lib.event_matches_filter(&event);
         let recursive = o.monitor && recursive;
-        let hidden = || recursive && moves.is_hidden(&lib, event.wd);
-        if report && o.quiet < 2 && mask & orig_events != 0 && !hidden() {
+        let hidden = recursive && moves.is_hidden(&lib, event.wd);
+        if report && o.quiet < 2 && mask & orig_events != 0 && !hidden {
             output_event(&mut lib, &o, &event);
         }
 
@@ -461,6 +467,11 @@ fn real_main() -> i32 {
 
         if !o.monitor {
             break event;
+        }
+        // Hidden events can also cause IN_Q_OVERFLOW and IN_IGNORED, which nobody asked for.
+        if !hidden && event.mask as i32 & events != 0 {
+            start = Instant::now();
+            expired = false;
         }
     };
 

@@ -290,6 +290,42 @@ test_expect_success 'renames of a listed directory do not extend the timeout' '
     test ! -e finished
 '
 
+test_expect_success 'files in a directory renamed to @<dir> do not extend the timeout' '
+    mkdir -p silent/dir &&
+    start_watch --monitor silent @silent/skip &&
+    mv silent/dir silent/skip &&
+    {
+        (
+            for i in $(seq 100); do
+                touch "silent/skip/$i" && mkdir silent/skip/sub &&
+                rmdir silent/skip/sub && sleep 0.05 || exit 1
+            done
+            touch written
+        ) &
+    } &&
+    writes=$! &&
+    test_when_finished "kill $writes; wait $writes; :" &&
+    finish_watch 2 &&
+    test_must_be_empty actual &&
+    kill -0 "$writes" &&
+    test ! -e written
+'
+
+test_expect_success 'a file created before the timeout is reported after hidden events' '
+    mkdir -p queued/dir &&
+    start_watch --monitor --format %f queued @queued/skip &&
+    mv queued/dir queued/skip &&
+    kill -STOP "$watcher" &&
+    touch queued/skip/hidden &&
+    mv queued queued-moved && mv queued-moved queued &&
+    touch queued/seen &&
+    sleep 2 &&
+    kill -CONT "$watcher" &&
+    finish_watch 2 &&
+    echo seen >expect &&
+    test_cmp expect actual
+'
+
 test_expect_success 'files are still reported if a filter hides that @<dir> was renamed' '
     mkdir -p filtered/dir/sub &&
     start_watch --monitor --exclude "sub/?$" --format %f filtered @filtered/skip &&
