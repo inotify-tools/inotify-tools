@@ -1,6 +1,6 @@
 #!/bin/sh
 
-test_description='Files deleted while inotifywait --recursive scans directories'
+test_description='Files and directories deleted while inotifywait --recursive scans directories'
 
 . ./watch-common.sh
 . ./sharness.sh
@@ -43,6 +43,38 @@ test_expect_success 'a directory is moved in while files come and go in it' '
         kill $watcher &&
         { wait $watcher || :; } &&
         mv watched/busy busy || return 1
+    done
+'
+
+test_expect_success 'inotifywait starts while subdirectories come and go' '
+    mkdir -p dirs/sub &&
+    subdirs=$(for i in $(seq 100); do echo $i sub/$i; done) &&
+    { (cd dirs && until test -e ../stop3 || ! kill -0 $$; do
+        mkdir $subdirs; touch sub/file; rm sub/file; rmdir $subdirs
+    done) & } &&
+    noise=$! &&
+    test_when_finished "touch stop3; wait $noise" &&
+    for run in $(seq 50); do
+        ../../src/inotifywait --quiet --recursive --timeout 30 --include sub/file dirs || return 1
+    done
+'
+
+# The files in the first directory keep the scan busy while the others change
+test_expect_success 'subdirectories are renamed and created while inotifywait starts' '
+    mkdir -p renamed/1 renamed/2 renamed/3 &&
+    first=$(find renamed -mindepth 1 | head -n 1) &&
+    second=$(find renamed -mindepth 1 | sed -n 2p) &&
+    last=$(find renamed -mindepth 1 | tail -n 1) &&
+    (cd $first && seq 20000 | xargs touch) &&
+    { (../../src/inotifywait --timeout 30 --event OPEN $first 2>opened &&
+        mv $second renamed/new && mv $last $second && mkdir renamed/created) & } &&
+    rename=$! && watcher=$rename &&
+    wait_for_line "Watches established." opened &&
+    start_watcher inotifywait "Watches established." \
+        --monitor --recursive --event CREATE --format "%w%f" renamed &&
+    wait $rename &&
+    for dir in $second renamed/new renamed/created; do
+        touch $dir/file && wait_for_line $dir/file actual || return 1
     done
 '
 
