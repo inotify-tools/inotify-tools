@@ -792,11 +792,13 @@ impl Inotifytools {
     /// Whether every filename of `wd` matches and is known to be right for the event that is
     /// handled now.  A rename above the listed directories isn't noticed.
     pub fn filenames_match(&self, wd: i32, matches: impl Fn(&[u8]) -> bool) -> bool {
-        let ids = self.watches_from_wd(wd);
-        !ids.is_empty()
-            && ids.iter().all(|&id| {
-                let name = self.watch(id).filename.to_bytes();
-                matches(name) && self.is_followed(id) && self.watch(id).is_at(name)
+        // The path could have been replaced while the watch was being added.
+        let target = self.file_from_wd(wd);
+        target.is_some()
+            && self.watches_from_wd(wd).iter().all(|&id| {
+                let watch = self.watch(id);
+                let name = watch.filename.to_bytes();
+                matches(name) && watch.file == target && self.is_followed(id) && watch.is_at(name)
             })
     }
 
@@ -2041,8 +2043,9 @@ impl Inotifytools {
                 if !keep_for_recursion {
                     let ev = self.current_event();
                     if !self.event_matches_filter(&ev) {
-                        if mask & IN_MOVE != 0 && mask & IN_ISDIR != 0 {
-                            // The caller doesn't hear about this rename.
+                        let moved_dir = mask & IN_MOVE != 0 && mask & IN_ISDIR != 0;
+                        if moved_dir || mask & IN_Q_OVERFLOW != 0 {
+                            // The caller won't know that it may have missed a rename.
                             self.filenames_unsure();
                         }
                         continue;
@@ -3234,6 +3237,37 @@ mod tests {
         }
         lib.cleanup();
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn unknown_watch_target_cannot_confirm_a_filename() {
+        let (mut lib, dir) = new_session("uncertain");
+        assert!(lib.watch_file(dir.as_bytes(), IN_CREATE));
+        let wd = lib.wd_from_filename(format!("{}/", dir).as_bytes());
+        lib.settle_filenames();
+        assert!(lib.filenames_match(wd, |_| true));
+
+        // The directory was replaced while its watch was being installed.
+        let id = lib.watch_from_wd(wd).unwrap();
+        lib.watches.get_mut(&id).unwrap().target = None;
+        assert!(!lib.filenames_match(wd, |_| true));
+        lib.cleanup();
+        std::fs::remove_dir(dir).unwrap();
+    }
+
+    #[test]
+    fn filtered_overflow_invalidates_filenames() {
+        let mut lib = Inotifytools::new();
+        assert!(lib.initialize());
+        assert!(lib.ignore_events_by_inverted_regex(Some(b"first$"), 0, 1));
+        let round = lib.settle_round;
+        // An overflow is next in the read buffer. The filter skips its empty name.
+        lib.first_byte = EVENT_SIZE as i32;
+        lib.bytes = (2 * EVENT_SIZE) as isize;
+        lib.wr_u32(EVENT_SIZE, u32::MAX);
+        lib.wr_u32(EVENT_SIZE + 4, IN_Q_OVERFLOW as u32);
+        assert!(lib.next_event_timeout(Some(Duration::ZERO)).is_none());
+        assert_ne!(lib.settle_round, round);
     }
 
     #[test]
