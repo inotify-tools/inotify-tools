@@ -8,6 +8,9 @@ test_description='inotifywait --monitor and a log inside the watched directory'
 test "$(uname)" = "FreeBSD" || test_set_prereq NOT_FREEBSD
 test "$(uname)" = "Linux" && test_set_prereq LINUX
 test "$(id -u)" = 0 || test_set_prereq NOT_ROOT
+# SELinux on Fedora does not allow this
+../../src/inotifywait --timeout 1 /proc/self/fd/1 2>&1 |
+    grep -q "Permission denied" || test_set_prereq WATCH_PIPE
 
 test_expect_success 'writes to the own log are not reported' '
     mkdir watched &&
@@ -100,7 +103,7 @@ test_expect_success LINUX 'writes to a watched named pipe are not reported' '
     exec 7<&-
 '
 
-test_expect_success LINUX 'writes to a pipe watched as /proc/self/fd/1 are not reported' '
+test_expect_success LINUX,WATCH_PIPE 'writes to a pipe watched as /proc/self/fd/1 are not reported' '
     rm -f error &&
     touch other &&
     {
