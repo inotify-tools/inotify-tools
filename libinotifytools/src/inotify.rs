@@ -1906,7 +1906,7 @@ impl Inotifytools {
                     ),
                     name,
                     "'] ",
-                    filename.unwrap_or_default(),
+                    filename.as_deref().unwrap_or(b"(path could not be resolved)"),
                     "\n"
                 );
             }
