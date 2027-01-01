@@ -1,0 +1,28 @@
+name: FreeBSD
+
+on: [push, pull_request]
+
+permissions:
+  contents: read
+
+# Not in build.yml: the action below downloads a script and a VM image
+# without checking their hashes, and a job in the same run could change
+# the artifacts that get released.
+jobs:
+  freebsd:
+    name: FreeBSD 15.2
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+    - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+      with:
+        fetch-depth: 0
+        persist-credentials: false
+    - name: build_and_test
+      uses: vmactions/freebsd-vm@6039daf7922cbb2e6f15e364505b13e777a06c45 # v1
+      with:
+        release: "15.2"
+        copyback: false
+        # The image downloads in seconds, and caching it takes 1 GB.
+        disable-cache: true
+        run: ./build_and_test.sh

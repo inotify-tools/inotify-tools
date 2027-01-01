@@ -15,10 +15,8 @@ else
 fi
 
 unit_test() {
-  if [ "$os" != "freebsd" ]; then
-    printf "\nunit test\n"
-    $MAKE cargo-test unit-test unit-test-static
-  fi
+  printf "\nunit test\n"
+  $MAKE cargo-test unit-test unit-test-static
 }
 
 integration_test() {
@@ -94,6 +92,8 @@ elif command -v dnf; then
   $pre rpm --import /etc/pki/rpm-gpg/RPM-GPG-KEY-CentOS-Official
   $pre dnf install -y --allowerasing gcc-c++ make cargo rust clang doxygen \
     e2fsprogs git diffutils
+elif [ "$os" = "freebsd" ]; then
+  $pre pkg install -y bash git gmake rust || true
 fi
 
 for i in $(seq 64 -1 11); do
@@ -123,9 +123,11 @@ if cargo clippy --version > /dev/null 2>&1; then
   cargo clippy --release --all-targets || true
 fi
 
-printf "gcc build\n"
+# clang is the system compiler on FreeBSD.
+if [ "$os" = "freebsd" ]; then compiler=clang; else compiler=gcc; fi
+printf "%s build\n" "$compiler"
 clean
-set_gcc
+"set_$compiler"
 build
 tests
 
