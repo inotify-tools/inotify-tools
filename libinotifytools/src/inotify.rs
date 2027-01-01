@@ -192,6 +192,20 @@ pub(crate) struct Watch {
     target: Option<(u64, u64)>,
     /// The kernel sent `IN_IGNORED`; only the statistics are still used.
     dropped: bool,
+    /// The round in which its filename was found to be right, see `settle_filenames`.
+    settled: u64,
+}
+
+impl Watch {
+    fn has_watched_parent(&self, names: &BTreeMap<Vec<u8>, u64>) -> bool {
+        let name = self.filename.to_bytes();
+        let dir = name.strip_suffix(b"/").unwrap_or(name).iter().rposition(|&c| c == b'/');
+        dir.map_or(false, |i| names.contains_key(&name[..=i]))
+    }
+
+    fn is_at(&self, path: &[u8]) -> bool {
+        self.file.is_some() && self.file == file_id(path, false)
+    }
 }
 
 impl Drop for Watch {
@@ -284,6 +298,12 @@ pub struct Inotifytools {
     displaced: BTreeMap<Vec<u8>, (u64, Vec<u8>)>,
     /// Watches renamed by the last `replace_filename`.
     last_moved: BTreeSet<u64>,
+    /// Filenames found to be right in an earlier round aren't trusted anymore.
+    settle_round: u64,
+    /// First new watch to check, or zero to check all filenames after a rename.
+    check_from: u64,
+    /// How many bytes may still be read, see `only_queued`.
+    read_limit: Option<usize>,
 
     /// strftime format for `%T`; like the original, "" still counts as set.
     timefmt: Option<Vec<u8>>,
@@ -349,6 +369,9 @@ impl Inotifytools {
             by_filename: BTreeMap::new(),
             displaced: BTreeMap::new(),
             last_moved: BTreeSet::new(),
+            settle_round: 1,
+            check_from: 0,
+            read_limit: None,
             timefmt: None,
             regex: None,
             invert_regexp: false,
@@ -444,6 +467,7 @@ impl Inotifytools {
         self.regex = None;
         // Descriptors start over, so unread events must not reach a new session.
         self.first_byte = 0;
+        self.read_limit = None;
         self.ignored_wd = None;
         self.event_watch = None;
 
@@ -547,6 +571,7 @@ impl Inotifytools {
             wd,
             dirf,
             dropped: false,
+            settled: 0,
             stats: WatchStats::default(),
         });
 
@@ -613,19 +638,14 @@ impl Inotifytools {
                 if from == newname
                     && !self.by_filename.contains_key(newname)
                     && !self.watch(*other).dropped
-                    && (!self.is_at(id, newname)
-                        || self.is_at(*other, name)
-                        || !self.is_at(id, newname)) =>
+                    && (!self.watch(id).is_at(newname)
+                        || self.watch(*other).is_at(name)
+                        || !self.watch(id).is_at(newname)) =>
             {
                 *other
             }
             _ => id,
         }
-    }
-
-    fn is_at(&self, id: u64, path: &[u8]) -> bool {
-        let file = self.watch(id).file;
-        file.is_some() && file == file_id(path, false)
     }
 
     /// A watch leaves its filename, so no exchange of that name can follow.
@@ -773,6 +793,123 @@ impl Inotifytools {
         unsafe { CStr::from_ptr(p) }.to_bytes().to_vec()
     }
 
+    /// Whether every filename of `wd` matches and is known to be right for the event that is
+    /// handled now.  A rename above the listed directories isn't noticed.
+    pub fn filenames_match(&self, wd: i32, matches: impl Fn(&[u8]) -> bool) -> bool {
+        // The path could have been replaced while the watch was being added.
+        let target = self.file_from_wd(wd);
+        target.is_some()
+            && self.watches_from_wd(wd).iter().all(|&id| {
+                let watch = self.watch(id);
+                let name = watch.filename.to_bytes();
+                matches(name) && watch.file == target && self.is_followed(id) && watch.is_at(name)
+            })
+    }
+
+    /// Whether renames in the directory `wd` can be followed.  If it's known by another name,
+    /// they are missed.
+    pub fn renames_match(&self, wd: i32) -> bool {
+        self.watches_from_wd(wd).iter().all(|&id| self.is_followed(id))
+    }
+
+    fn is_followed(&self, id: u64) -> bool {
+        let name = self.watch(id).filename.to_bytes();
+        // Without the name, `replace_filename` misses it.
+        self.by_filename.get(name) == Some(&id) && self.renames_are_seen(name)
+    }
+
+    /// Whether the watch at `name` and all directories above it are settled, up to the first one
+    /// that was asked for.  A gap means that a directory in between was lost, so what is below it
+    /// can be moved unnoticed.
+    fn renames_are_seen(&self, name: &[u8]) -> bool {
+        let dirs = (0..name.len()).rev().filter(|&i| name[i] == b'/').map(|i| &name[..=i]);
+        let mut settled = dirs.map(|dir| {
+            let id = self.by_filename.get(dir);
+            id.map(|&id| self.watch(id).settled == self.settle_round)
+        });
+        settled.by_ref().take_while(|s| s.is_some()).all(|s| s == Some(true))
+            && settled.all(|s| s.is_none())
+    }
+
+    /// Find out which filenames are right.  Events can be read long after they happened, so
+    /// that's only certain while none is waiting.
+    pub fn settle_filenames(&mut self) {
+        if self.check_from == self.next_id || self.fanotify_mode || self.first_byte != 0 {
+            return;
+        }
+        let mut pfd = libc::pollfd { fd: self.fd, events: libc::POLLIN, revents: 0 };
+        let mut pending = || unsafe { libc::poll(&mut pfd, 1, 0) } != 0;
+        // Even skipping settled watches can delay a new watch in a large tree.
+        // Check the queue in batches to avoid a system call for every skipped watch.
+        const BATCH: usize = 512;
+        let mut checked = 0;
+        let mut check = |w: &mut Watch| {
+            if checked % BATCH == 0 && pending() {
+                return false;
+            }
+            checked += 1;
+            if w.settled == self.settle_round {
+                return true;
+            }
+            let name = w.filename.to_bytes();
+            // At the root, follow a listed symlink. Below another watch, moving
+            // the link itself isn't reported as a directory move.
+            let len = name.iter().rposition(|&c| c != b'/').map_or(name.len(), |i| i + 1);
+            let right = w.is_at(&name[..len])
+                || (!w.has_watched_parent(&self.by_filename) && w.is_at(name));
+            // A new directory may need a watch now. Resume when the queue drains.
+            if pending() {
+                return false;
+            }
+            if right {
+                w.settled = self.settle_round;
+            }
+            true
+        };
+        let done = if self.check_from == 0 {
+            self.watches.values_mut().all(|w| check(w))
+        } else {
+            // Adding a directory doesn't change any of the old names.
+            (self.check_from..self.next_id)
+                .all(|id| self.watches.get_mut(&id).map_or(true, |w| check(w)))
+        };
+        if done {
+            self.check_from = self.next_id;
+        }
+    }
+
+    /// The directory above a listed one isn't watched, so only the listed one tells that it was
+    /// renamed.
+    fn moved_itself(&mut self, wd: i32) {
+        if !self
+            .watches_from_wd(wd)
+            .iter()
+            .all(|&id| self.watch(id).has_watched_parent(&self.by_filename))
+        {
+            self.filenames_unsure();
+        }
+    }
+
+    /// A directory can lose its watch when it moves out and still have watched children.
+    pub fn moving_directory(&mut self, name: &[u8]) -> bool {
+        use std::ops::Bound::{Included, Unbounded};
+        let mut names = self.by_filename.range::<[u8], _>((Included(name), Unbounded));
+        match names.next() {
+            Some((first, _)) if first == name => true,
+            Some((first, _)) if first.starts_with(name) => {
+                self.filenames_unsure();
+                false
+            }
+            _ => false,
+        }
+    }
+
+    /// Something was renamed in a way that can't be followed.
+    pub fn filenames_unsure(&mut self) {
+        self.settle_round += 1;
+        self.check_from = 0;
+    }
+
     /// The watch filename and length of its directory part for an event.
     pub(crate) fn dirname_from_event_ptr(&mut self, wd: i32) -> (*const c_char, usize) {
         let filename = self.filename_from_wd_ptr(wd);
@@ -868,6 +1005,7 @@ impl Inotifytools {
         let entries: Vec<u64> = self.by_filename.values().copied().collect();
         let last_moved = mem::take(&mut self.last_moved);
         let mut exchange = false;
+        let mut unsure = false;
         for id in entries {
             let w = match self.watches.get(&id) {
                 Some(v) => v,
@@ -882,6 +1020,9 @@ impl Inotifytools {
             if cur.starts_with(oldname) && inside && cur != newname {
                 let name = cat!(newname, &cur[oldname.len()..]);
                 let moved = self.moved_watch(id, &name);
+                // Two moves of the same watch can be an exchange, even when
+                // the other directory wasn't watched.
+                unsure |= moved != id || (self.check_from == 0 && last_moved.contains(&id));
                 // When folders are exchanged, files that came with the first
                 // rename stay, unless something else was renamed in between.
                 exchange |= moved != id && last_moved.contains(&id);
@@ -890,6 +1031,10 @@ impl Inotifytools {
                     self.last_moved.insert(moved);
                 }
             }
+        }
+        self.check_from = 0;
+        if unsure {
+            self.filenames_unsure();
         }
     }
 
@@ -1707,6 +1852,23 @@ impl Inotifytools {
         self.next_events_raw_timeout(timeout, 1).then(|| self.current_event())
     }
 
+    /// While `on`, return only events that were queued when it was turned on.
+    pub fn only_queued(&mut self, on: bool) {
+        if !on {
+            self.read_limit = None;
+        } else if self.read_limit.is_none() {
+            let mut bytes: c_uint = 0;
+            // For fanotify, the size doesn't include file names.  Only finish what was read.
+            if !self.fanotify_mode
+                && unsafe { libc::ioctl(self.fd, libc::FIONREAD, &mut bytes) } != 0
+            {
+                // The next read reports the error.
+                return;
+            }
+            self.read_limit = Some(bytes as usize);
+        }
+    }
+
     /// Get the next event, waiting until roughly `num_events` events are
     /// available.  `timeout` in seconds; negative blocks.
     pub fn next_events(&mut self, timeout: c_long, num_events: c_int) -> Option<Event> {
@@ -1771,6 +1933,9 @@ impl Inotifytools {
             }
 
             if !buffered {
+                if self.read_limit == Some(0) {
+                    return false;
+                }
                 let remaining = match timeout {
                     None | Some(Duration::ZERO) => Duration::ZERO,
                     Some(limit) => match time_left(started, limit) {
@@ -1830,12 +1995,9 @@ impl Inotifytools {
 
                 let cap = EVENT_SIZE * MAX_EVENTS;
                 let off = (self.bytes.max(0) as usize).min(cap);
+                let size = self.read_limit.map_or(cap - off, |limit| limit.min(cap - off));
                 let n = unsafe {
-                    libc::read(
-                        self.fd,
-                        self.evbuf.as_mut_ptr().cast::<u8>().add(off).cast(),
-                        cap - off,
-                    )
+                    libc::read(self.fd, self.evbuf.as_mut_ptr().cast::<u8>().add(off).cast(), size)
                 };
                 if n < 0 {
                     self.error = errno();
@@ -1848,6 +2010,7 @@ impl Inotifytools {
                     return false;
                 }
                 self.this_bytes = n as isize;
+                self.read_limit = self.read_limit.map(|limit| limit - n as usize);
             }
 
             // more_events:
@@ -1891,6 +2054,10 @@ impl Inotifytools {
                 continue;
             }
 
+            if self.rd_u32(self.ret_off + 4) & IN_MOVE_SELF as u32 != 0 {
+                self.moved_itself(self.rd_u32(self.ret_off) as i32);
+            }
+
             if self.regex.is_some() {
                 let mask = self.rd_u32(self.ret_off + 4) as i32;
                 // Keep new directories available for recursive watch bookkeeping.
@@ -1898,6 +2065,11 @@ impl Inotifytools {
                 if !keep_for_recursion {
                     let ev = self.current_event();
                     if !self.event_matches_filter(&ev) {
+                        let moved_dir = mask & IN_MOVE != 0 && mask & IN_ISDIR != 0;
+                        if moved_dir || mask & IN_Q_OVERFLOW != 0 {
+                            // The caller won't know that it may have missed a rename.
+                            self.filenames_unsure();
+                        }
                         continue;
                     }
                 }
@@ -3087,6 +3259,68 @@ mod tests {
         }
         lib.cleanup();
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn unknown_watch_target_cannot_confirm_a_filename() {
+        let (mut lib, dir) = new_session("uncertain");
+        assert!(lib.watch_file(dir.as_bytes(), IN_CREATE));
+        let wd = lib.wd_from_filename(format!("{}/", dir).as_bytes());
+        lib.settle_filenames();
+        assert!(lib.filenames_match(wd, |_| true));
+
+        // The directory was replaced while its watch was being installed.
+        let id = lib.watch_from_wd(wd).unwrap();
+        lib.watches.get_mut(&id).unwrap().target = None;
+        assert!(!lib.filenames_match(wd, |_| true));
+        lib.cleanup();
+        std::fs::remove_dir(dir).unwrap();
+    }
+
+    #[test]
+    fn only_queued_events_are_returned() {
+        let (mut lib, dir) = new_session("queued");
+        assert!(lib.watch_file(dir.as_bytes(), IN_CREATE));
+        let create = |name: &str| std::fs::write(format!("{}/{}", dir, name), "").unwrap();
+        let next = |lib: &mut Inotifytools| {
+            lib.next_event_timeout(Some(Duration::from_millis(100))).map(|event| event.name)
+        };
+        create("a");
+        create("b");
+        lib.only_queued(true);
+        create("c");
+        assert_eq!(next(&mut lib).unwrap(), b"a");
+        lib.only_queued(true);
+        assert_eq!(next(&mut lib).unwrap(), b"b");
+        assert!(next(&mut lib).is_none());
+        assert_eq!(lib.error(), 0);
+        lib.only_queued(false);
+        assert_eq!(next(&mut lib).unwrap(), b"c");
+
+        // A new session isn't limited anymore.
+        lib.only_queued(true);
+        lib.cleanup();
+        assert!(lib.initialize());
+        assert!(lib.watch_file(dir.as_bytes(), IN_CREATE));
+        create("d");
+        assert_eq!(next(&mut lib).unwrap(), b"d");
+        lib.cleanup();
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn filtered_overflow_invalidates_filenames() {
+        let mut lib = Inotifytools::new();
+        assert!(lib.initialize());
+        assert!(lib.ignore_events_by_inverted_regex(Some(b"first$"), 0, 1));
+        let round = lib.settle_round;
+        // An overflow is next in the read buffer. The filter skips its empty name.
+        lib.first_byte = EVENT_SIZE as i32;
+        lib.bytes = (2 * EVENT_SIZE) as isize;
+        lib.wr_u32(EVENT_SIZE, u32::MAX);
+        lib.wr_u32(EVENT_SIZE + 4, IN_Q_OVERFLOW as u32);
+        assert!(lib.next_event_timeout(Some(Duration::ZERO)).is_none());
+        assert_ne!(lib.settle_round, round);
     }
 
     #[test]

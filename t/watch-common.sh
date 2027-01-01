@@ -23,6 +23,7 @@ start_watcher() {
     watcher=$!
     test_when_finished '
         if test -n "$watcher"; then
+            kill -CONT "$watcher" 2>/dev/null
             kill "$watcher" 2>/dev/null
             wait "$watcher" 2>/dev/null
         fi
