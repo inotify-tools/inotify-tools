@@ -1,12 +1,15 @@
 #!/bin/sh
 
 # Helpers for tests that run a watcher in the background as $watcher.
+
+# Wait until the file $2 has the line $1, at least 10 seconds: changing many files
+# can take more than a second on a busy machine.
 wait_for_line() {
     attempts=0
     until grep -Fxq "$1" "$2"; do
         kill -0 "$watcher" 2>/dev/null || return 1
         attempts=$((attempts + 1))
-        test "$attempts" -lt 100 || return 1
+        test "$attempts" -lt 1000 || return 1
         sleep 0.01
     done
 }

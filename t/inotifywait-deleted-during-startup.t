@@ -30,10 +30,13 @@ test_expect_success 'inotifywait starts while files come and go (needs a filesys
 test_expect_success 'a directory is moved in while files come and go in it' '
     mkdir -p watched busy/sub &&
     files=$(for i in $(seq 500); do echo $i sub/$i; done) &&
-    { (cd busy && until test -e "$SHARNESS_TRASH_DIRECTORY/stop2" || ! kill -0 $$; do
+    # Enter the directory first, it is moved soon
+    cd busy &&
+    { until test -e "$SHARNESS_TRASH_DIRECTORY/stop2" || ! kill -0 $$; do
         touch $files sub/file; rm $files sub/file
-    done) & } &&
+    done & } &&
     noise=$! &&
+    cd .. &&
     test_when_finished "touch stop2; wait $noise" &&
     for run in $(seq 20); do
         start_watcher inotifywait "Watches established." \
