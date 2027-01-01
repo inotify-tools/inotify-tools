@@ -1213,7 +1213,8 @@ impl Inotifytools {
 
         let mut buf: libc::statfs = unsafe { mem::zeroed() };
         if unsafe { libc::statfs(cpath.as_ptr(), &mut buf) } != 0 {
-            ceprint!("Statfs failed on ", fname, ": ", strerror(errno()), "\n");
+            self.error = errno();
+            ceprint!("Statfs failed on ", fname, ": ", strerror(self.error), "\n");
             return None;
         }
         let set_fsid = |f: &mut [u8], buf: &libc::statfs| {
@@ -1300,7 +1301,8 @@ impl Inotifytools {
                 let cd = cstring(d);
                 let mount_fd = unsafe { libc::open(cd.as_ptr(), libc::O_RDONLY) };
                 if mount_fd < 0 {
-                    ceprint!("Failed to open ", d, ": ", strerror(errno()), "\n");
+                    self.error = errno();
+                    ceprint!("Failed to open ", d, ": ", strerror(self.error), "\n");
                     return None;
                 }
                 let mntid = match self.mount_id_from_fd(mount_fd) {
@@ -1360,7 +1362,8 @@ impl Inotifytools {
             let cd = cstring(d);
             dirf = unsafe { libc::open(cd.as_ptr(), libc::O_PATH) };
             if dirf < 0 {
-                ceprint!("Failed to open ", d, ": ", strerror(errno()), "\n");
+                self.error = errno();
+                ceprint!("Failed to open ", d, ": ", strerror(self.error), "\n");
                 return None;
             }
         }
@@ -1566,8 +1569,9 @@ impl Inotifytools {
     }
 
     /// Like [`Inotifytools::watch_recursively_with_exclude`]. With
-    /// `skip_deleted`, the scan skips a missing entry if `readdir()` said it
-    /// isn't a directory and the path of its directory still leads there.
+    /// `skip_deleted`, the scan skips a missing entry if the path of its
+    /// directory still leads there. If that could be a subdirectory, it looks
+    /// again for directories it hasn't found yet.
     pub fn watch_tree(
         &mut self,
         path: &[u8],
@@ -1594,13 +1598,26 @@ impl Inotifytools {
         let my_path: Vec<u8> =
             if path.last() != Some(&b'/') { cat!(path, "/") } else { path.to_vec() };
 
+        // Device and inode numbers of the subdirectories that were found.
+        let mut found = HashSet::new();
+        let mut missing = false;
+        let mut rescan = false;
         loop {
             let ent = unsafe { libc::readdir(dir) };
             if ent.is_null() {
-                break;
+                if rescan || !missing {
+                    break;
+                }
+                // It could have been renamed or replaced, so look again.
+                rescan = true;
+                unsafe { libc::rewinddir(dir) };
+                continue;
             }
             // Without a known type it could be a directory.
             let is_file = !matches!(unsafe { (*ent).d_type }, libc::DT_DIR | libc::DT_UNKNOWN);
+            if rescan && is_file {
+                continue;
+            }
             let name = unsafe { CStr::from_ptr((*ent).d_name.as_ptr()) }.to_bytes().to_vec();
             if name != b"." && name != b".." {
                 let next_file = cstring(&cat!(my_path, name));
@@ -1608,13 +1625,17 @@ impl Inotifytools {
                 if unsafe { libc::lstat(next_file.as_ptr(), &mut st) } == -1 {
                     let e = errno();
                     self.error = e;
-                    let skip = e == EACCES
-                        || (e == ENOENT && skip_deleted && is_file && is_open_dir(&cpath, dir));
+                    let skip =
+                        e == EACCES || (e == ENOENT && skip_deleted && is_open_dir(&cpath, dir));
                     if !skip {
                         unsafe { libc::closedir(dir) };
                         return false;
                     }
+                    missing |= e == ENOENT && !is_file;
                 } else if st.st_mode & libc::S_IFMT == libc::S_IFDIR {
+                    if !found.insert((st.st_dev, st.st_ino)) && rescan {
+                        continue;
+                    }
                     let next_file = cat!(my_path, name, "/");
                     if !is_excluded(&next_file, exclude_list) {
                         let status =
