@@ -1216,15 +1216,7 @@ impl Inotifytools {
             ceprint!("Statfs failed on ", fname, ": ", strerror(errno()), "\n");
             return None;
         }
-        let set_fsid = |f: &mut [u8], buf: &libc::statfs| {
-            let fsid: [u8; 8] = unsafe { mem::transmute_copy(&buf.f_fsid) };
-            f[4..12].copy_from_slice(&fsid);
-            // btrfs fsid.val[1] differs per subvolume. Hash the mount fd by val[0].
-            if buf.f_type as u32 as i64 == fid::BTRFS_SUPER_MAGIC {
-                fid::clear_fsid_val1(f);
-            }
-        };
-        set_fsid(&mut f, &buf);
+        f[4..12].copy_from_slice(&fid::statfs_fsid(&buf));
 
         let is_link = self.scope == WatchScope::Inode && {
             use std::os::unix::ffi::OsStrExt;
@@ -1238,7 +1230,7 @@ impl Inotifytools {
             if fd >= 0 {
                 if unsafe { libc::fstatfs(fd, &mut buf) } == 0 {
                     let target = f.clone();
-                    set_fsid(&mut f, &buf);
+                    f[4..12].copy_from_slice(&fid::statfs_fsid(&buf));
                     link_fid = f != target;
                 }
                 unsafe { libc::close(fd) };
@@ -1453,15 +1445,11 @@ impl Inotifytools {
         if dirf > 0 && mount_fd == libc::AT_FDCWD && self.scope == WatchScope::Inode {
             // The same handle can be another file on another filesystem.
             let mut here: libc::statfs = unsafe { mem::zeroed() };
-            if unsafe { libc::fstatfs(dirf, &mut here) } == 0 {
-                let fsid: [u8; 8] = unsafe { mem::transmute_copy(&here.f_fsid) };
-                // btrfs fsid.val[1] differs per subvolume, and is cleared in `f`.
-                let btrfs = here.f_type as u32 as i64 == fid::BTRFS_SUPER_MAGIC;
-                let len = if btrfs { 4 } else { 8 };
-                if f.get(4..4 + len) != Some(&fsid[..len]) {
-                    unsafe { libc::close(dirf) };
-                    dirf = -1;
-                }
+            if unsafe { libc::fstatfs(dirf, &mut here) } == 0
+                && f.get(4..12) != Some(&fid::statfs_fsid(&here))
+            {
+                unsafe { libc::close(dirf) };
+                dirf = -1;
             }
         }
         if dirf > 0 {

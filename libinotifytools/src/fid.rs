@@ -87,6 +87,15 @@ pub fn clear_fsid_val1(f: &mut [u8]) {
     }
 }
 
+/// The fsid of a filesystem as it is stored in a fid, for btrfs without `val[1]`.
+pub fn statfs_fsid(buf: &libc::statfs) -> [u8; 8] {
+    let mut fsid: [u8; 8] = unsafe { std::mem::transmute_copy(&buf.f_fsid) };
+    if buf.f_type as u32 as i64 == BTRFS_SUPER_MAGIC {
+        fsid[4..].fill(0);
+    }
+    fsid
+}
+
 pub fn handle_bytes(f: &[u8]) -> u32 {
     u32::from_ne_bytes([get(f, 12), get(f, 13), get(f, 14), get(f, 15)])
 }
