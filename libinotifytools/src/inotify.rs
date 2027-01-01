@@ -1487,7 +1487,7 @@ impl Inotifytools {
                 None => {
                     let path = self.watched_file_path(f, file);
                     *by_file = path.is_some();
-                    if !*by_file {
+                    if !*by_file && self.verbosity > 1 {
                         ceprint!("Failed to lookup path by directory fid.\n");
                     }
                     return path;
